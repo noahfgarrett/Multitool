@@ -13,7 +13,7 @@ export interface ChangelogEntry {
 export const CHANGELOG: ChangelogEntry[] = [
   {
     version: '4.9.0',
-    date: 'PLACEHOLDER',
+    date: '2026-12-16T20:23:24Z',
     type: 'feature',
     stats: { features: 2, fixes: 5, tools: 1 },
     notes: `### PDF Annotate
