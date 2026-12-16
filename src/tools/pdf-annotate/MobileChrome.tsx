@@ -16,9 +16,9 @@
  * testable; PdfAnnotateTool owns all the state.
  */
 
-import { memo } from 'react'
+import { memo, useRef } from 'react'
 import {
-  Menu, MousePointer2, Paintbrush, Highlighter, TextSelect,
+  Menu, MousePointer2, Paintbrush, Highlighter, Type, MessageSquare,
   Eraser, MoreHorizontal, ChevronDown, X,
   ZoomIn, ZoomOut, Maximize, Search, Undo2, Redo2, RotateCcw, RotateCw,
   Mail, Printer, FileSpreadsheet, Download, Minimize2, Maximize2, FileText,
@@ -26,7 +26,7 @@ import {
 
 // ── Shared types ─────────────────────────────────────────────────────────
 
-export type MobileCoreTool = 'select' | 'pencil' | 'highlighter' | 'text' | 'eraser'
+export type MobileCoreTool = 'select' | 'pencil' | 'highlighter' | 'text' | 'callout' | 'eraser'
 
 export interface MobilePeekBarProps {
   activeTool: string
@@ -70,12 +70,13 @@ export const MobilePeekBar = memo(function MobilePeekBar({
     { id: 'select', label: 'Select', Icon: MousePointer2 },
     { id: 'pencil', label: 'Pencil', Icon: Paintbrush },
     { id: 'highlighter', label: 'Highlight', Icon: Highlighter },
-    { id: 'text', label: 'Text', Icon: TextSelect },
+    { id: 'text', label: 'Text', Icon: Type },
+    { id: 'callout', label: 'Callout', Icon: MessageSquare },
     { id: 'eraser', label: 'Eraser', Icon: Eraser },
   ]
 
-  const longPressTimer = { current: null as number | null }
-  const longPressFired = { current: false }
+  const longPressTimer = useRef<number | null>(null)
+  const longPressFired = useRef(false)
   const LONG_PRESS_MS = 500
 
   const handleToolPointerDown = (tool: MobileCoreTool, e: React.PointerEvent<HTMLButtonElement>): void => {
@@ -95,8 +96,8 @@ export const MobilePeekBar = memo(function MobilePeekBar({
 
   return (
     <div
-      className="flex items-center gap-1 px-2 border-b border-white/[0.06] flex-shrink-0 bg-[#001218] relative"
-      style={{ height: 44, touchAction: 'none' }}
+      className="flex items-center flex-wrap gap-1 px-1 py-1 border-b border-white/[0.06] flex-shrink-0 bg-[#001218] relative"
+      style={{ touchAction: 'none' }}
       data-mobile-peek-bar
     >
       <button
@@ -107,9 +108,11 @@ export const MobilePeekBar = memo(function MobilePeekBar({
         <Menu size={18} />
       </button>
 
-      <div className="w-px h-5 bg-white/[0.08] mx-0.5" />
+      <span className="flex-1 text-xs text-white/80 font-medium">
+        {tools.find(t => t.id === activeTool)?.label ?? 'Tools'}
+      </span>
 
-      <div className="flex items-center gap-0.5 flex-1 min-w-0">
+      <div className="order-last w-full flex items-center justify-between gap-0.5">
         {tools.map(({ id, label, Icon }) => {
           const isActive = activeTool === id || (id === 'pencil' && activeTool === 'pencil')
           return (
@@ -125,7 +128,8 @@ export const MobilePeekBar = memo(function MobilePeekBar({
               onPointerCancel={cancelLongPress}
               onPointerLeave={cancelLongPress}
               aria-label={label}
-              className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors ${
+              aria-pressed={isActive}
+              className={`flex-1 min-w-0 h-10 rounded-lg flex items-center justify-center transition-colors ${
                 isActive
                   ? 'bg-[#14B8A6]/15 text-[#14B8A6] ring-1 ring-inset ring-[#14B8A6]/30'
                   : 'text-white/60 hover:text-white hover:bg-white/[0.06]'
@@ -136,17 +140,9 @@ export const MobilePeekBar = memo(function MobilePeekBar({
           )
         })}
 
-        <button
-          onClick={onOpenDrawer}
-          aria-label="More tools"
-          className="w-9 h-9 rounded-lg flex items-center justify-center text-white/60 hover:text-white hover:bg-white/[0.06] transition-colors"
-        >
-          <MoreHorizontal size={18} />
-        </button>
       </div>
 
-      {pageCount > 1 && (
-        <button
+      <button
           onClick={onOpenTopOverlay}
           aria-label="Page navigation and tools"
           className="flex items-center gap-1 px-2 h-9 rounded-lg text-[11px] text-white/60 hover:text-white hover:bg-white/[0.06] tabular-nums whitespace-nowrap flex-shrink-0"
@@ -154,7 +150,13 @@ export const MobilePeekBar = memo(function MobilePeekBar({
           <span className="whitespace-nowrap">{currentPage}&nbsp;/&nbsp;{pageCount}</span>
           <ChevronDown size={12} className="opacity-60 flex-shrink-0" />
         </button>
-      )}
+        <button
+          onClick={onOpenDrawer}
+          aria-label="More tools"
+          className="w-9 h-9 rounded-lg flex items-center justify-center text-white/60 hover:text-white hover:bg-white/[0.06] transition-colors"
+        >
+          <MoreHorizontal size={18} />
+        </button>
     </div>
   )
 })
@@ -431,7 +433,7 @@ export const MobileLongPressPopover = memo(function MobileLongPressPopover({
   const left = Math.max(8, Math.min(x - W / 2, window.innerWidth - W - 8))
   const top = Math.min(y + 12, window.innerHeight - H - 8)
 
-  const showStrokeWidth = tool !== 'select' && tool !== 'text'
+  const showStrokeWidth = tool !== 'select' && tool !== 'text' && tool !== 'callout'
 
   return (
     <>

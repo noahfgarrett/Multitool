@@ -1,4 +1,4 @@
-import type { Point, CalibrationState } from './types.ts'
+import type { Point, CalibrationState, PolyMeasurement, CountGroup } from './types.ts'
 
 // ── Helper functions ────────────────────────────────────
 
@@ -460,4 +460,23 @@ export function drawCountGroupSummary(
   ctx.fillText(text, x + padX + 16, y + th / 2)
 
   ctx.restore()
+}
+
+/** Shared by the live canvas, print preview and PDF measurement overlay. */
+export function drawMeasurementGroups(
+  ctx: CanvasRenderingContext2D, scale: number, calibration: CalibrationState,
+  measurements: PolyMeasurement[], groups: CountGroup[], selected?: string | null,
+) {
+  for (const m of measurements) {
+    const active = m.id === selected
+    if (m.mode === 'polylength') drawPolylength(ctx, m.points, scale, calibration, active)
+    if (m.mode === 'area') drawAreaPolygon(ctx, m.points, scale, calibration, m.closed ?? true, active, m.depth)
+    if (m.mode === 'angle') drawAngleMeasurement(ctx, m.points, scale, active)
+  }
+  groups.forEach((group, index) => {
+    group.points.forEach((pt, i) => drawCountMarker(ctx, pt, i + 1, group.color, scale))
+    if (group.points.length) {
+      drawCountGroupSummary(ctx, group.label, group.points.length, 10, 10 + index * 40, group.color, scale)
+    }
+  })
 }

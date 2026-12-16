@@ -262,8 +262,13 @@ async function getVisibleMetrics(page: Page): Promise<VisibleSurfaceMetrics> {
           renderedSurfaceArea += inspected.area
         }
         if (canvas.classList.contains('pdf-tile') && canvas.width > 0 && canvas.height > 0) {
-          tileCanvasCount++
-          tileRenderedArea += inspected.area
+          // Zoom keeps the old grid visible until its replacement arrives.
+          // Only count tiles rasterized for the current on-screen scale.
+          const targetWidth = canvas.getBoundingClientRect().width * window.devicePixelRatio
+          if (inspected.area > 0 && Math.abs(canvas.width - targetWidth) <= 1) {
+            tileCanvasCount++
+            tileRenderedArea += inspected.area
+          }
         }
         if (inspected.readable) pageReadable = true
         if (inspected.blackLike) blackCanvasLikeCount++
@@ -476,7 +481,7 @@ async function runBenchmark(): Promise<void> {
     currentStage = 'high-zoom'
     await zoomTo(page, 400)
     const highZoomStarted = Date.now()
-    const highZoomFirstTile = await waitForReadable(page, 8_000)
+    const highZoomFirstTile = await waitForTileCoverage(page, Number.EPSILON, 8_000)
     highZoomFirstTile.ms = Date.now() - highZoomStarted
     const highZoomCoverage = await waitForTileCoverage(page, 0.85, 10_000)
     highZoomCoverage.ms = Date.now() - highZoomStarted

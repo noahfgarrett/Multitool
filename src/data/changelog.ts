@@ -12,6 +12,22 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '4.9.0',
+    date: 'PLACEHOLDER',
+    type: 'feature',
+    stats: { features: 2, fixes: 5, tools: 1 },
+    notes: `### PDF Annotate
+- Redesigned text and callout tools
+- Draggable arrows and separate colors
+- Faster rendering on large drawings
+- Smoother mobile pinch zoom
+- Clearer imported callouts
+- More reliable PDF exports
+
+### Multitool
+- Smaller standalone download`,
+  },
+  {
     version: '4.8.4',
     date: '2026-08-04T19:17:07Z',
     type: 'fix',

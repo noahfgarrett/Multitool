@@ -8,7 +8,7 @@ export function wrapText(text: string, maxWidth: number, fontSize: number, bold 
   const measure = measureFn || ((t: string) => t.length * charWidth)
   const result: string[] = []
   for (const line of text.split('\n')) {
-    if (!line) { result.push(''); continue }
+    if (!line || measure(line) <= maxWidth) { result.push(line); continue }
     const words = line.split(' ')
     let current = ''
     for (const word of words) {
@@ -19,22 +19,32 @@ export function wrapText(text: string, maxWidth: number, fontSize: number, bold 
       } else {
         current = test
       }
+      // Keep unbroken part numbers and pasted URLs inside the box, including
+      // during PDF export. Iterate by code point to preserve surrogate pairs.
+      if (current === word && maxWidth > 0 && measure(word) > maxWidth) {
+        current = ''
+        for (const char of word) {
+          if (current && measure(current + char) > maxWidth) {
+            result.push(current)
+            current = ''
+          }
+          current += char
+        }
+      }
     }
     result.push(current)
   }
   return result
 }
 
-// ── Auto-height text box helper ──────────────────────
-
-export function computeTextBoxHeight(ann: Annotation, defaultH: number, measureFn?: (text: string) => number): number {
-  if (!ann.text || !ann.width) return defaultH
-  const fs = ann.fontSize || (ann.type === 'callout' ? 14 : 16)
-  const lh = ann.lineHeight || 1.3
-  const lines = wrapText(ann.text, ann.width, fs, ann.bold || false, measureFn)
-  const contentH = lines.length * fs * lh
-  const padding = ann.type === 'callout' ? 8 : 0
-  return Math.max(defaultH, contentH + padding)
+/** Inverse of the box rotation. Arrow tips remain in page space. */
+export function unrotateTextPoint(ann: Annotation, point: Point): Point {
+  if (!ann.rotation || !ann.width || !ann.height) return point
+  const cx = ann.points[0].x + ann.width / 2
+  const cy = ann.points[0].y + ann.height / 2
+  const angle = -ann.rotation * Math.PI / 180
+  const x = point.x - cx, y = point.y - cy
+  return { x: cx + x * Math.cos(angle) - y * Math.sin(angle), y: cy + x * Math.sin(angle) + y * Math.cos(angle) }
 }
 
 // ── Nearest point on rectangle edge ─────────────────
@@ -52,6 +62,21 @@ export function nearestPointOnRect(rx: number, ry: number, rw: number, rh: numbe
     return { x: px, y: ry + rh }
   }
   return { x: cx, y: cy }
+}
+
+// The wings are angled, so their base is closer to the tip than their
+// length. Extend the shaft just inside the triangle to avoid a hairline gap.
+export function calloutArrow(ann: Annotation, point: Point) {
+  const tip = unrotateTextPoint(ann, point)
+  const box = ann.points[0]
+  const origin = nearestPointOnRect(box.x, box.y, ann.width!, ann.height!, tip.x, tip.y)
+  const angle = Math.atan2(tip.y - origin.y, tip.x - origin.x)
+  const length = Math.min(10, Math.hypot(tip.x - origin.x, tip.y - origin.y) * 0.8)
+  const half = Math.PI / 7
+  const shaft = length * Math.cos(half) * 0.9
+  const end = { x: tip.x - shaft * Math.cos(angle), y: tip.y - shaft * Math.sin(angle) }
+  const wings = [angle - half, angle + half].map(a => ({ x: -length * Math.cos(a), y: -length * Math.sin(a) }))
+  return { tip, origin, end, wings }
 }
 
 // ── Callout box hit-test ────────────────────────────
@@ -100,6 +125,7 @@ export function ptSegDist(p: Point, a: Point, b: Point): number {
 // ── Main hit-test ────────────────────────────────────
 
 export function hitTest(p: Point, ann: Annotation, threshold: number): boolean {
+  if (ann.type === 'text' || ann.type === 'callout') p = unrotateTextPoint(ann, p)
   const th = threshold + ann.strokeWidth / 2
   switch (ann.type) {
     case 'pencil':
@@ -110,10 +136,7 @@ export function hitTest(p: Point, ann: Annotation, threshold: number): boolean {
         }
         return false
       }
-      for (let i = 0; i < ann.points.length - 1; i++) {
-        if (ptSegDist(p, ann.points[i], ann.points[i + 1]) < th) return true
-      }
-      return false
+      return ann.points.length >= 2 && pathHitsCircle(ann.points, p, th)
     case 'line':
     case 'arrow':
       return ann.points.length >= 2 && ptSegDist(p, ann.points[0], ann.points[1]) < th
@@ -164,7 +187,8 @@ export function hitTest(p: Point, ann: Annotation, threshold: number): boolean {
       const bNy = Math.max(y, Math.min(y + ann.height, p.y))
       if (Math.hypot(p.x - bNx, p.y - bNy) < th) return true
       if (ann.arrows) {
-        for (const tip of ann.arrows) {
+        for (const point of ann.arrows) {
+          const tip = unrotateTextPoint(ann, point)
           const origin = nearestPointOnRect(x, y, ann.width, ann.height, tip.x, tip.y)
           if (ptSegDist(p, origin, tip) < th) return true
         }
@@ -193,7 +217,30 @@ export function circleSegIntersections(center: Point, radius: number, a: Point, 
   return pts
 }
 
+// Only committed, immutable point arrays pass through hit testing.
+const pathBounds = new WeakMap<Point[], { left: number; top: number; right: number; bottom: number }>()
+
+function boundsForPath(points: Point[]) {
+  const cached = pathBounds.get(points)
+  if (cached) return cached
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const point of points) {
+    left = Math.min(left, point.x)
+    top = Math.min(top, point.y)
+    right = Math.max(right, point.x)
+    bottom = Math.max(bottom, point.y)
+  }
+  const bounds = { left, top, right, bottom }
+  pathBounds.set(points, bounds)
+  return bounds
+}
+
 export function pathHitsCircle(points: Point[], center: Point, radius: number): boolean {
+  if (points.length > 4) {
+    const box = boundsForPath(points)
+    if (center.x < box.left - radius || center.x > box.right + radius
+      || center.y < box.top - radius || center.y > box.bottom + radius) return false
+  }
   if (points.length === 1) return Math.hypot(points[0].x - center.x, points[0].y - center.y) < radius
   for (let i = 0; i < points.length - 1; i++) {
     if (ptSegDist(center, points[i], points[i + 1]) < radius) return true

@@ -1,86 +1,53 @@
-import type { PageRefs } from './types.ts'
+import type { PDFFile } from '@/types'
+import { getPDFDocument, getMaxRenderScale, renderPageToCanvas } from '@/utils/pdf.ts'
 
 /**
- * Print the annotated PDF by compositing each page's PDF canvas and annotation
- * canvas into images, embedding them in a hidden iframe, and invoking the
- * browser's native print dialog.
+ * Print from the document, independent of viewport tiles and evicted pages.
+ * Reuse a single pair of canvases and avoid synchronous base64 encoding.
  */
 export async function printAnnotatedPDF(
-  pageRefsMap: Map<number, PageRefs>,
-  pageCount: number,
-  pageDimsMap: Map<number, { width: number; height: number }>,
+  file: PDFFile,
+  rotations: Record<number, number>,
+  paint: (page: number, overlay: HTMLCanvasElement, scale: number) => Promise<void>,
 ): Promise<void> {
+  const doc = await getPDFDocument(file)
   const iframe = document.createElement('iframe')
-  iframe.style.position = 'fixed'
-  iframe.style.left = '-9999px'
-  iframe.style.top = '-9999px'
-  iframe.style.width = '0'
-  iframe.style.height = '0'
-  iframe.style.border = 'none'
+  iframe.style.cssText = 'position:fixed;left:-9999px;top:0;width:0;height:0;border:0'
   document.body.appendChild(iframe)
-
+  const urls: string[] = []
+  const base = document.createElement('canvas')
+  const overlay = document.createElement('canvas')
   try {
-    const iframeDoc = iframe.contentDocument
-    if (!iframeDoc) throw new Error('Could not access iframe document')
-
-    iframeDoc.open()
-    iframeDoc.write('<!DOCTYPE html><html><head><style>')
-    iframeDoc.write(`
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      body { background: white; }
-      .page { page-break-after: always; display: flex; justify-content: center; align-items: center; }
-      .page:last-child { page-break-after: auto; }
-      .page img { max-width: 100%; height: auto; display: block; }
-      @media print {
-        .page { page-break-after: always; }
-        .page:last-child { page-break-after: auto; }
-        .page img { max-width: 100%; height: auto; }
-      }
-    `)
-    iframeDoc.write('</style></head><body>')
-
-    for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
-      const refs = pageRefsMap.get(pageNum)
-      if (!refs) continue
-
-      const dims = pageDimsMap.get(pageNum)
-      if (!dims) continue
-
-      const { pdfCanvas, annCanvas } = refs
-
-      // Create a composite canvas at the high-DPI buffer resolution
-      const compositeCanvas = document.createElement('canvas')
-      compositeCanvas.width = pdfCanvas.width
-      compositeCanvas.height = pdfCanvas.height
-
-      const ctx = compositeCanvas.getContext('2d')
-      if (!ctx) continue
-
-      // Draw PDF layer first, then annotation layer, then active canvas on top
-      ctx.drawImage(pdfCanvas, 0, 0)
-      ctx.drawImage(annCanvas, 0, 0)
-      if (refs.activeCanvas) {
-        ctx.drawImage(refs.activeCanvas, 0, 0)
-      }
-
-      const dataUrl = compositeCanvas.toDataURL('image/png')
-
-      iframeDoc.write(
-        `<div class="page"><img src="${dataUrl}" width="${dims.width}" height="${dims.height}" /></div>`,
-      )
+    const target = iframe.contentDocument
+    if (!target) throw new Error('Could not access print document')
+    const style = target.createElement('style')
+    style.textContent = 'body { margin: 0 } img { display:block; max-width:100%; height:auto; break-after:page } img:last-child { break-after:auto }'
+    target.head.appendChild(style)
+    for (let page = 1; page <= file.pageCount; page++) {
+      const rotation = rotations[page] || 0
+      const proxy = await doc.getPage(page)
+      const { width, height } = proxy.getViewport({ scale: 1, rotation })
+      const scale = Math.min(2, getMaxRenderScale(width, height))
+      await renderPageToCanvas(file, page, base, scale, rotation, true)
+      overlay.width = base.width
+      overlay.height = base.height
+      await paint(page, overlay, scale)
+      base.getContext('2d')!.drawImage(overlay, 0, 0)
+      const blob = await new Promise<Blob | null>(resolve => base.toBlob(resolve, 'image/png'))
+      if (!blob) throw new Error(`Could not prepare page ${page} for printing`)
+      const img = target.createElement('img')
+      img.width = Math.round(width)
+      img.src = URL.createObjectURL(blob)
+      urls.push(img.src)
+      target.body.appendChild(img)
+      await img.decode()
     }
-
-    iframeDoc.write('</body></html>')
-    iframeDoc.close()
-
-    // Allow images to fully decode before triggering print
-    await new Promise<void>((resolve) => setTimeout(resolve, 300))
-
     iframe.contentWindow?.print()
   } finally {
-    // Delay removal slightly so the print dialog can finish rendering
+    base.width = overlay.width = 0
     setTimeout(() => {
-      document.body.removeChild(iframe)
+      iframe.remove()
+      for (const url of urls) URL.revokeObjectURL(url)
     }, 1000)
   }
 }

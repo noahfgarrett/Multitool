@@ -29,7 +29,7 @@ A few of them do more than the name suggests:
 
 The same source produces three builds. `src/utils/viteBuildMode.ts` decides which one.
 
-- `npm run build` writes `dist/Multitool.html`. `vite-plugin-singlefile` inlines every script and stylesheet, and the OCR models and ONNX wasm go in too, so the file is about 125 MB (53 MB gzipped). `scripts/gzip-dist.mjs` writes the `.gz` copy that releases use for in-app updates.
+- `npm run build` writes `dist/Multitool.html`. `vite-plugin-singlefile` inlines every script and stylesheet, and the OCR models and ONNX wasm go in too, so the file is about 90 MiB (42 MiB gzipped). `scripts/gzip-dist.mjs` writes the `.gz` copy that releases use for in-app updates.
 - `npm run build:pwa` writes `dist-pages/`, a normal code-split build of about 8 MB. OCR is swapped for a stub (`src/utils/ocr/pwaRuntime.ts`). This is the version on GitHub Pages.
 - `npm run tauri:build` packages a desktop app with Tauri 2 from a code-split build. `.github/workflows/tauri-windows.yml` builds the Windows installer when run manually.
 

@@ -55,6 +55,11 @@ async function getCachedDoc(fileId: string, file: File): Promise<pdfjsLib.PDFDoc
   return doc
 }
 
+/** Borrow the loaded document for read-only operations. Its lifetime belongs to the cache. */
+export function getPDFDocument(pdf: PDFFile): Promise<pdfjsLib.PDFDocumentProxy> {
+  return getCachedDoc(pdf.id, pdf.file)
+}
+
 export function generateId(): string {
   return crypto.randomUUID()
 }
@@ -124,6 +129,8 @@ export async function generateThumbnail(
   pageNumber: number,
   targetHeight: number = 200,
   quality: number = 0.7,
+  showAnnotations = false,
+  rotation?: number,
 ): Promise<string> {
   const doc = await getCachedDoc(pdfFile.id, pdfFile.file)
 
@@ -132,9 +139,9 @@ export async function generateThumbnail(
   }
 
   const page = await doc.getPage(pageNumber)
-  const baseViewport = page.getViewport({ scale: 1.0 })
+  const baseViewport = page.getViewport({ scale: 1.0, rotation })
   const scale = Math.min(targetHeight / baseViewport.height, 0.5)
-  const viewport = page.getViewport({ scale })
+  const viewport = page.getViewport({ scale, rotation })
 
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d', { alpha: false })
@@ -147,7 +154,7 @@ export async function generateThumbnail(
     canvasContext: ctx,
     viewport,
     intent: 'display',
-    annotationMode: pdfjsLib.AnnotationMode.DISABLE,
+    annotationMode: showAnnotations ? pdfjsLib.AnnotationMode.ENABLE : pdfjsLib.AnnotationMode.DISABLE,
   }).promise
   const dataUrl = canvasToThumbnailDataUrl(canvas, quality)
 
@@ -272,6 +279,7 @@ export async function renderPageToCanvas(
   canvas: HTMLCanvasElement,
   scale: number = 1.5,
   rotation: number = 0,
+  preview = false,
 ): Promise<void> {
   // Claim a generation synchronously. Any earlier in-flight call that sees a
   // newer generation on its next await checkpoint will bail out.
@@ -330,13 +338,10 @@ export async function renderPageToCanvas(
     canvasContext: offCtx,
     viewport,
     transform,
-    // 'print' intent renders at full fidelity (no display-specific shortcuts),
-    // producing sharper text edges and more accurate colors.
-    intent: 'print',
-    // Disable PDF-native annotations — our own annotation layer handles everything.
-    // Without this, native PDF stamps/comments render on the same canvas and
-    // conflict with our annotation system.
-    annotationMode: pdfjsLib.AnnotationMode.DISABLE,
+    // Screen previews must honor View/NoView and native appearance streams.
+    // OCR and other processing callers keep their original content-only mode.
+    intent: preview ? 'display' : 'print',
+    annotationMode: preview ? pdfjsLib.AnnotationMode.ENABLE : pdfjsLib.AnnotationMode.DISABLE,
   })
   activeRenderTasks.set(canvas, renderTask)
 
@@ -452,8 +457,8 @@ export async function renderPageTile(
     canvasContext: offCtx,
     viewport,
     transform,
-    intent: 'print',
-    annotationMode: pdfjsLib.AnnotationMode.DISABLE,
+    intent: 'display',
+    annotationMode: pdfjsLib.AnnotationMode.ENABLE,
   })
   activeRenderTasks.set(tileCanvas, renderTask)
 
@@ -1072,14 +1077,19 @@ export async function getAllPageDimensions(
   pdfFile: PDFFile,
   scale: number,
   rotations: Record<number, number> = {},
-): Promise<Map<number, { width: number; height: number }>> {
+): Promise<Map<number, { width: number; height: number; rotation: number }>> {
   const doc = await getCachedDoc(pdfFile.id, pdfFile.file)
-  const dims = new Map<number, { width: number; height: number }>()
-  for (let i = 1; i <= doc.numPages; i++) {
-    const page = await doc.getPage(i)
-    const rotation = rotations[i] || 0
-    const viewport = page.getViewport({ scale, rotation })
-    dims.set(i, { width: Math.floor(viewport.width), height: Math.floor(viewport.height) })
+  const dims = new Map<number, { width: number; height: number; rotation: number }>()
+  // Bound worker requests while avoiding a separate round trip per page.
+  const batchSize = 16
+  for (let start = 1; start <= doc.numPages; start += batchSize) {
+    const batch = Array.from({ length: Math.min(batchSize, doc.numPages - start + 1) },
+      (_, offset) => doc.getPage(start + offset))
+    for (const page of await Promise.all(batch)) {
+      const rotation = rotations[page.pageNumber] ?? page.rotate
+      const viewport = page.getViewport({ scale, rotation })
+      dims.set(page.pageNumber, { rotation, width: Math.floor(viewport.width), height: Math.floor(viewport.height) })
+    }
   }
   return dims
 }

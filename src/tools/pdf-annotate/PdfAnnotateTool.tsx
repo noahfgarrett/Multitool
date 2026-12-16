@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect, useLayoutEffect, memo } from 'react'
+import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, memo } from 'react'
 import { FileDropZone } from '@/components/common/FileDropZone.tsx'
 import { Button } from '@/components/common/Button.tsx'
 import { Modal } from '@/components/common/Modal.tsx'
@@ -11,14 +11,14 @@ import { exportAnnotatedPdf, buildAnnotatedPdfBytes } from './exportPdf.ts'
 import { findTextMatches, reconcileFindIndex } from './findUtils.ts'
 import type { FindTextItem } from './findUtils.ts'
 import { createTesseractWorker, recognizeCanvasWithPaddle, recognizeCanvasWithTesseract, tesseractBlocksToWords } from '@/utils/ocr/runtime.ts'
-import { loadPDFFile, renderPageToCanvas, generateThumbnail, removePDFFromCache, extractPositionedText, getAllPageDimensions, validatePageRange, isRenderingCancelled, getMaxRenderScale, renderPageTile, getMaxCanvasPixels, cancelCanvasRender, prefetchPDFPages } from '@/utils/pdf.ts'
+import { getPDFDocument, loadPDFFile, renderPageToCanvas, generateThumbnail, removePDFFromCache, extractPositionedText, getAllPageDimensions, validatePageRange, isRenderingCancelled, getMaxRenderScale, renderPageTile, getMaxCanvasPixels, cancelCanvasRender, prefetchPDFPages } from '@/utils/pdf.ts'
 import { buildTileGrid, getTileCanvasBytes, releaseTile, teardownTileGrid } from './tileRendering.ts'
 import type { PageTile } from './tileRendering.ts'
 import { getPagesToRelease } from './pageResourceWindow.ts'
 import { collapseCanvasForRelease, restoreCanvasForRender } from './canvasResourceState.ts'
 import { getTileItemsToReleaseForBudget } from './tileBudget.ts'
 import type { TileBudgetItem } from './tileBudget.ts'
-import { getPagesIntersectingViewportMargin } from './viewportResourceWindow.ts'
+import { closestPage, pagesInWindow } from './viewportResourceWindow.ts'
 import { getTileRenderPriority, insertTileRenderJob } from './tileRenderQueue.ts'
 import { shouldUseTileRendering } from './tileRenderingStrategy.ts'
 import { getPagesToRenderInProtectedWindow } from './pageRenderScheduling.ts'
@@ -37,9 +37,7 @@ import {
   Download, RotateCcw, RotateCw, Undo2, Redo2,
   Eraser, Highlighter,
   ZoomIn, ZoomOut, Maximize, ChevronDown, ChevronLeft, ChevronRight, PanelLeft,
-  X, Ruler, TextSelect, MousePointer2, Strikethrough, Paintbrush,
-  Bold, Italic, Underline, AlignLeft, AlignCenter, AlignRight, AlignJustify,
-  Superscript, Subscript, List, ListOrdered,
+  X, Ruler, TextSelect, MousePointer2, Strikethrough, List,
   Search, Crop, Tag, Printer, FileSpreadsheet, StickyNote as StickyNoteIcon,
   MessageCircle, Mail, FileText, ScanText, Layers, ImagePlus, Eye, EyeOff, Plus, Trash2,
   Copy, BookOpen, Blend, Star, MoreHorizontal, ChevronsLeft, ChevronsRight,
@@ -62,7 +60,6 @@ import {
   saveWithPicker,
 } from './types.ts'
 import {
-  wrapText, computeTextBoxHeight, nearestPointOnRect, hitTestCalloutBox,
   getHandles, hitTestHandle, ptSegDist, hitTest,
   pathHitsCircle, splitPathByEraser, shapeToPolyline, getAnnotationBounds,
   snapToContent, rotatePoint,
@@ -71,12 +68,12 @@ import {
 } from './geometry.ts'
 import type { AlignmentType } from './geometry.ts'
 import {
-  drawCloudEdge, drawAnnotation, drawSelectionUI, drawMeasurement, renderFreehandStroke,
+  drawCloudEdge, drawAnnotation, drawSelectionUI, drawMeasurement, drawInk,
 } from './drawing.ts'
 import { snapToEdge } from './edgeSnapping.ts'
 import { computeSnapGuides, boundsFromRect } from './snapGuides.ts'
 import type { SnapGuide } from './snapGuides.ts'
-import { drawPolylength, drawAreaPolygon, drawAngleMeasurement, drawCountMarker, drawCountGroupSummary } from './measurementDrawing.ts'
+import { drawPolylength, drawAreaPolygon, drawAngleMeasurement, drawMeasurementGroups } from './measurementDrawing.ts'
 import { printAnnotatedPDF } from './printUtil.ts'
 import { exportMeasurementsToCSV, gatherMeasurementData } from './csvExport.ts'
 import { drawStickyNotePin, drawStickyNoteExpanded, hitTestStickyNote } from './stickyNoteDrawing.ts'
@@ -84,26 +81,21 @@ import { ChatBubble } from './ChatBubble.tsx'
 import CommentsPanel from './CommentsPanel.tsx'
 import { ExportModal } from './ExportModal.tsx'
 import { EmailModal } from './EmailModal.tsx'
-import { embedAnnotationData, extractAnnotationData } from './metadataEmbed.ts'
+import { readReviewData, removeReviewAppearance } from './metadataEmbed.ts'
 import { sendAnnotatedPDF } from './emailUtil.ts'
 import { generateMarkupReport, generateMarkupCSV } from './markupReport.ts'
 import MarkupsList from './MarkupsList.tsx'
 import { CompareMode } from './CompareMode.tsx'
 import { StampLibrary } from './StampLibrary.tsx'
 // getUserProfile and UserProfile are used in usePdfAnnotateState
-import FloatingToolbar from './FloatingToolbar.tsx'
+import { createPortal } from 'react-dom'
+import { TextToolbar } from './TextToolbar.tsx'
+import { ArrowHandles } from './ArrowHandles.tsx'
+import { dragTextBox, fitTextBox, nextArrow, placeTextBox, textLayout } from './textLayout.ts'
 import {
   MobilePeekBar, MobileTopOverlay, MobileThumbSheet, MobileLongPressPopover,
   type MobileCoreTool,
 } from './MobileChrome.tsx'
-
-// ── Font picker groups ──────────────────────────────────
-const FONT_GROUPS: { label: string; fonts: string[] }[] = [
-  { label: 'Sans Serif', fonts: ['Arial', 'Helvetica', 'Verdana', 'Tahoma', 'Trebuchet MS', 'Calibri'] },
-  { label: 'Serif', fonts: ['Times New Roman', 'Georgia', 'Palatino', 'Garamond'] },
-  { label: 'Monospace', fonts: ['Courier New', 'Consolas', 'Monaco', 'Lucida Console'] },
-  { label: 'Display', fonts: ['Comic Sans MS', 'Impact'] },
-]
 
 const PAGE_RESOURCE_KEEP_RADIUS = 1
 const PAGE_RESOURCE_CLEANUP_DELAY_MS = 120
@@ -115,7 +107,7 @@ const PAGE_PROXY_PREFETCH_DELAY_MS = 40
 const PAGE_PROXY_PREFETCH_AHEAD_COUNT = 2
 const PAGE_PROXY_PREFETCH_BEHIND_COUNT = 1
 const PAGE_GAP_PX = 24
-const TILE_CANVAS_BUDGET_BYTES = 640 * 1024 * 1024
+const TILE_CANVAS_BUDGET_BYTES = 256 * 1024 * 1024
 const PROGRESSIVE_TILE_MIN_PIXELS = 1.5 * 1024 * 1024
 const PROGRESSIVE_TILE_MIN_AXIS_PX = 1800
 const MAX_CONCURRENT_TILE_RENDERS = 2
@@ -321,6 +313,14 @@ const LayerRow = memo(function LayerRow({ layer, isActive, annotationCount, onSe
   )
 })
 
+// Keep DOM handlers and long-lived observers stable while reading the most
+// recent committed React state (including after a delayed PDF or image render).
+function useStableCallback<Args extends unknown[], Result>(fn: (...args: Args) => Result) {
+  const latest = useRef(fn)
+  useLayoutEffect(() => { latest.current = fn })
+  return useCallback((...args: Args) => latest.current(...args), [])
+}
+
 // ── Component ──────────────────────────────────────────
 
 export default function PdfAnnotateTool() {
@@ -360,7 +360,6 @@ export default function PdfAnnotateTool() {
     pageInputActive, setPageInputActive, copiedStyleRef,
     shapesDropdownOpen, setShapesDropdownOpen,
     activeDraw, setActiveDraw,
-    textDropdownOpen, setTextDropdownOpen,
     activeText, setActiveText,
     toolPresets, setToolPresets, presetsOpen, setPresetsOpen,
     bookmarks, setBookmarks, bookmarksOpen, setBookmarksOpen,
@@ -376,7 +375,6 @@ export default function PdfAnnotateTool() {
     mobileThumbSheetOpen, setMobileThumbSheetOpen,
     mobileLongPressPopover, setMobileLongPressPopover,
     drawerShapesOpen, setDrawerShapesOpen,
-    drawerTextOpen, setDrawerTextOpen,
     drawerMeasureOpen, setDrawerMeasureOpen,
     drawerStampOpen, setDrawerStampOpen,
     drawerMoreToolsOpen, setDrawerMoreToolsOpen,
@@ -393,13 +391,10 @@ export default function PdfAnnotateTool() {
     selectedAnnId, setSelectedAnnId,
     selectedAnnIds, setSelectedAnnIds,
     editingTextId, setEditingTextId,
-    editingTextValue, setEditingTextValue,
-    textareaRef, blurTimeoutRef, lastCommittedTextRef,
-    editingTextIdRef, textOverlayTick, setTextOverlayTick,
-    escapeCommittedRef, preHighlightRef, dblClickRef,
+    textareaRef, editingTextIdRef, preHighlightRef, dblClickRef,
     textDragRef, generalDragRef, rotationDragRef,
     isDraggingAnn, setIsDraggingAnn, isOverTrash, setIsOverTrash, trashZoneRef,
-    calloutArrowDragRef, selectedArrowIdx, setSelectedArrowIdx,
+    selectedArrowIdx, setSelectedArrowIdx,
     cloudPreviewRef, cloudLastClickRef,
     measurements, setMeasurements,
     calibration, setCalibration,
@@ -439,7 +434,7 @@ export default function PdfAnnotateTool() {
     activePageRef, maxCanvasWidthRef, observerRef,
     scrollRef, innerRef, zoomLayoutRef, paddedWrapperRef, gestureTransformRef, pinchCommitRef, pageTileGridsRef, pendingOldTileGridsRef, zoomRef, focusModeRef, currentPageRef,
     panRef, spaceHeldRef,
-    shapesDropdownRef, textDropdownRef, zoomDropdownRef,
+    shapesDropdownRef, zoomDropdownRef,
     stampDropdownRef, contextMenuRef,
     hoverPosRef, eraserCursorDivRef, tooltipDivRef,
     cropDrawRef, pageRenderScaleRef, findInputRef,
@@ -476,6 +471,7 @@ export default function PdfAnnotateTool() {
   const scrollIdleCenterPageRef = useRef(1)
   const scrollDirectionRef = useRef<'forward' | 'backward' | 'none'>('none')
 
+  const pendingTextTap = useRef<{ pointer: number; page: number; x: number; y: number } | null>(null)
   const pencilOnlyMode = useAppStore((s) => s.pencilOnlyMode)
 
   // Alignment snap guides (visual-only, no position snapping)
@@ -484,28 +480,9 @@ export default function PdfAnnotateTool() {
   // Rubber band (marquee) selection ref
   const rubberBandRef = useRef<{ startPt: Point; currentPt: Point } | null>(null)
 
-  // Font picker dropdown state
-  const [fontPickerOpen, setFontPickerOpen] = useState(false)
-  const fontPickerRefStable = useRef<HTMLDivElement>(null)
-
-  // Close font picker on outside click or Escape
-  useEffect(() => {
-    if (!fontPickerOpen) return
-    const handleClick = (e: MouseEvent) => {
-      if (fontPickerRefStable.current && !fontPickerRefStable.current.contains(e.target as Node)) {
-        setFontPickerOpen(false)
-      }
-    }
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setFontPickerOpen(false)
-    }
-    document.addEventListener('mousedown', handleClick)
-    document.addEventListener('keydown', handleKey)
-    return () => {
-      document.removeEventListener('mousedown', handleClick)
-      document.removeEventListener('keydown', handleKey)
-    }
-  }, [fontPickerOpen])
+  const [calloutBorder, setCalloutBorder] = useState('#0F766E')
+  const [calloutFill, setCalloutFill] = useState<string | undefined>()
+  const editOrigin = useRef<Annotation | null>(null)
 
   // Tool preset callbacks
   const saveToolPreset = useCallback((name: string) => {
@@ -603,26 +580,48 @@ export default function PdfAnnotateTool() {
 
   // ── Render helpers (page-aware) ────────────────────────
 
-  const redrawPage = useCallback((pageNum: number) => {
-    const refs = pageRefsMap.current.get(pageNum)
-    if (!refs) return
-    const canvas = refs.annCanvas
+  const matchesByPage = useMemo(() => {
+    const pages = new Map<number, number[]>()
+    findMatches.forEach((match, index) => {
+      const list = pages.get(match.pageNum)
+      if (list) list.push(index)
+      else pages.set(match.pageNum, [index])
+    })
+    return pages
+  }, [findMatches])
+  const paintedOverlays = useRef(new WeakSet<HTMLCanvasElement>())
+  const paintOverlay = (pageNum: number, print?: { canvas: HTMLCanvasElement; scale: number }) => {
+    const canvas = print?.canvas ?? pageRefsMap.current.get(pageNum)?.annCanvas
     if (!canvas || canvas.width === 0) return
-    const ctx = canvas.getContext('2d')!
-    const rs = pageRenderScaleRef.current.get(pageNum) ?? RENDER_SCALE
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-
-    const isActive = pageNum === activePageRef.current
+    const isActive = !print && pageNum === activePageRef.current
     const mods = eraserModsRef.current
+    const matches = !print && matchesByPage.get(pageNum)
+    // Avoid materializing a full-resolution backing store on untouched pages.
+    const hasInk = annotations[pageNum]?.length || measurements[pageNum]?.length
+      || polyMeasurements[pageNum]?.length || countGroups[pageNum]?.length
+      || stickyNotes[pageNum]?.length || cropRegions[pageNum] || matches
+      || (isActive && (mods.added.length || snapGuidesRef.current.length))
+    if (!hasInk && !paintedOverlays.current.has(canvas)) return
+    const ctx = canvas.getContext('2d')!
+    const rs = print?.scale ?? pageRenderScaleRef.current.get(pageNum) ?? RENDER_SCALE
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    if (!hasInk) {
+      paintedOverlays.current.delete(canvas)
+      return
+    }
+    paintedOverlays.current.add(canvas)
     const hiddenLayerIds = new Set(layers.filter(l => !l.visible).map(l => l.id))
     const pageAnns = (annotations[pageNum] || [])
       .filter(a => !isActive || !mods.removed.has(a.id))
       .filter(a => !a.layerId || !hiddenLayerIds.has(a.layerId))
-    const eraserHovering = activeTool === 'eraser' && eraserHoverIdsRef.current.size > 0
+    const eraserHovering = !print && activeTool === 'eraser' && eraserHoverIdsRef.current.size > 0
     for (const ann of pageAnns) {
-      // Hide canvas-drawn text/callout while textarea overlay is active (Konva.js pattern)
-      const isBeingEdited = ann.id === editingTextIdRef.current && (ann.type === 'text' || ann.type === 'callout')
-      if (!isBeingEdited) {
+      // Mobile has a separate, readable input and a live preview on the page.
+      const isBeingEdited = !print && ann.id === editingTextIdRef.current && (ann.type === 'text' || ann.type === 'callout')
+      // Keep the callout frame and arrows visible under the inline editor.
+      if (isBeingEdited && !isMobile) {
+        drawAnnotation(ctx, { ...ann, text: '' }, rs)
+      } else {
         // Dim annotations under the eraser cursor
         if (eraserHovering && eraserHoverIdsRef.current.has(ann.id)) {
           ctx.save()
@@ -653,28 +652,10 @@ export default function PdfAnnotateTool() {
           }
         }
       }
-      if (ann.id === selectedAnnId && !isBeingEdited) {
+      if (!print && ann.id === selectedAnnId && !isBeingEdited) {
         // When multi-selected, draw without handles for the primary too
         drawSelectionUI(ctx, ann, rs, selectedAnnIds.size <= 1)
-        if (ann.type === 'callout' && selectedArrowIdx !== null && ann.arrows && selectedArrowIdx < ann.arrows.length) {
-          const tip = ann.arrows[selectedArrowIdx]
-          const origin = nearestPointOnRect(ann.points[0].x, ann.points[0].y, ann.width!, ann.height!, tip.x, tip.y)
-          ctx.save()
-          ctx.strokeStyle = '#EF4444'
-          ctx.lineWidth = 2
-          ctx.setLineDash([5, 3])
-          ctx.beginPath()
-          ctx.moveTo(origin.x * rs, origin.y * rs)
-          ctx.lineTo(tip.x * rs, tip.y * rs)
-          ctx.stroke()
-          ctx.setLineDash([])
-          ctx.fillStyle = '#EF4444'
-          ctx.beginPath()
-          ctx.arc(tip.x * rs, tip.y * rs, 5, 0, Math.PI * 2)
-          ctx.fill()
-          ctx.restore()
-        }
-      } else if (selectedAnnIds.size > 1 && selectedAnnIds.has(ann.id) && !isBeingEdited) {
+      } else if (!print && selectedAnnIds.size > 1 && selectedAnnIds.has(ann.id) && !isBeingEdited) {
         drawSelectionUI(ctx, ann, rs, false)
       }
     }
@@ -685,7 +666,7 @@ export default function PdfAnnotateTool() {
     }
 
     // Hover highlight
-    if (hoveredAnnId && hoveredAnnId !== selectedAnnId) {
+    if (!print && hoveredAnnId && hoveredAnnId !== selectedAnnId) {
       const hovAnn = pageAnns.find(a => a.id === hoveredAnnId)
       if (hovAnn) {
         const bounds = getAnnotationBounds(hovAnn)
@@ -703,11 +684,10 @@ export default function PdfAnnotateTool() {
     }
 
     // Find highlights — highlight only the matching substring, not the full word
-    if (findMatches.length > 0) {
+    if (matches) {
       ctx.save()
-      for (let fi = 0; fi < findMatches.length; fi++) {
+      for (const fi of matches) {
         const fm = findMatches[fi]
-        if (fm.pageNum !== pageNum) continue
         ctx.globalAlpha = fi === findIdx ? 0.7 : 0.35
         ctx.fillStyle = fi === findIdx ? '#f97316' : '#facc15'
         ctx.fillRect(fm.matchX * rs, fm.item.y * rs, fm.matchW * rs, fm.item.height * rs)
@@ -743,33 +723,11 @@ export default function PdfAnnotateTool() {
     // Committed measurements for this page
     const pageMeasurements = measurements[pageNum] || []
     for (const m of pageMeasurements) {
-      drawMeasurement(ctx, m, rs, calibration, m.id === selectedMeasureId)
+      drawMeasurement(ctx, m, rs, calibration, !print && m.id === selectedMeasureId)
     }
 
-    // Committed poly measurements
-    const pagePolyMeas = polyMeasurements[pageNum] || []
-    for (const pm of pagePolyMeas) {
-      const isActive = pm.id === selectedMeasureId
-      if (pm.mode === 'polylength') {
-        drawPolylength(ctx, pm.points, rs, calibration, isActive)
-      } else if (pm.mode === 'area') {
-        drawAreaPolygon(ctx, pm.points, rs, calibration, pm.closed ?? true, isActive, pm.depth)
-      } else if (pm.mode === 'angle') {
-        drawAngleMeasurement(ctx, pm.points, rs, isActive)
-      }
-    }
-
-    // Count group markers
-    const pageGroups = countGroups[pageNum] || []
-    for (let gi = 0; gi < pageGroups.length; gi++) {
-      const group = pageGroups[gi]
-      for (let i = 0; i < group.points.length; i++) {
-        drawCountMarker(ctx, group.points[i], i + 1, group.color, rs)
-      }
-      if (group.points.length > 0) {
-        drawCountGroupSummary(ctx, group.label, group.points.length, 10, 10 + gi * 40, group.color, rs)
-      }
-    }
+    drawMeasurementGroups(ctx, rs, calibration, polyMeasurements[pageNum] ?? [], countGroups[pageNum] ?? [],
+      print ? null : selectedMeasureId)
 
     // Sticky notes
     const pageStickyNotes = stickyNotes[pageNum] || []
@@ -784,7 +742,7 @@ export default function PdfAnnotateTool() {
     }
 
     // Alignment snap guides (visual-only, drawn on top of everything)
-    if (snapGuidesRef.current.length > 0 && pageNum === activePageRef.current) {
+    if (snapGuidesRef.current.length > 0 && isActive) {
       const dims = pageDimsMap.current.get(pageNum)
       if (dims) {
         ctx.save()
@@ -806,18 +764,15 @@ export default function PdfAnnotateTool() {
         ctx.restore()
       }
     }
-  }, [annotations, selectedAnnId, selectedAnnIds, measurements, calibration, selectedMeasureId, selectedArrowIdx, hoveredAnnId, getAnnotation, findMatches, findIdx, cropRegions, polyMeasurements, countGroups, stickyNotes, commentThreads, chatBubbleTarget, layers])
+  }
+
+  const redrawPage = useStableCallback((pageNum: number) => paintOverlay(pageNum))
 
   const redrawAll = useCallback(() => {
     for (const pageNum of renderedPagesRef.current) {
       redrawPage(pageNum)
     }
   }, [redrawPage])
-  // Latest redrawAll for deferred callbacks. A requestAnimationFrame scheduled by
-  // undo/redo would otherwise run the closure from before the state change and
-  // repaint the annotations that were just undone.
-  const redrawAllRef = useRef(redrawAll)
-  redrawAllRef.current = redrawAll
 
   const rememberReadablePage = useCallback((pageNum: number) => {
     const pageCount = pdfFileRef.current?.pageCount ?? pageNum
@@ -867,22 +822,16 @@ export default function PdfAnnotateTool() {
     renderedPagesRef.current.delete(pageNum)
   }, [])
 
+  const readPageBounds = useCallback((page: number) =>
+    pageRefsMap.current.get(page)!.container.getBoundingClientRect(), [])
+
   const getProtectedPageWindow = useCallback(() => {
     const scrollEl = scrollRef.current
     if (!scrollEl) return new Set<number>()
     const viewport = scrollEl.getBoundingClientRect()
-    const pages = Array.from(pageRefsMap.current, ([pageNum, refs]) => {
-      const rect = refs.container.getBoundingClientRect()
-      return { pageNum, top: rect.top, bottom: rect.bottom }
-    })
-
-    return new Set(getPagesIntersectingViewportMargin({
-      pages,
-      viewportTop: viewport.top,
-      viewportBottom: viewport.bottom,
-      marginPx: PAGE_RENDER_ROOT_MARGIN_PX,
-    }))
-  }, [])
+    return pagesInWindow(pageRefsMap.current.size, readPageBounds,
+      viewport.top - PAGE_RENDER_ROOT_MARGIN_PX, viewport.bottom + PAGE_RENDER_ROOT_MARGIN_PX)
+  }, [readPageBounds])
 
   const cleanupDistantPageResources = useCallback((centerPage: number) => {
     if (!pdfFile) return
@@ -906,6 +855,11 @@ export default function PdfAnnotateTool() {
   }, [pdfFile, getProtectedPageWindow, releasePageResources])
 
   const enforceTileCanvasBudget = useCallback((centerPage: number) => {
+    let bytesInUse = 0
+    for (const grid of pageTileGridsRef.current.values()) {
+      for (const tile of grid.tiles) bytesInUse += getTileCanvasBytes(tile)
+    }
+    if (bytesInUse <= TILE_CANVAS_BUDGET_BYTES) return
     const tileById = new Map<string, PageTile>()
     const items: TileBudgetItem[] = []
 
@@ -936,7 +890,7 @@ export default function PdfAnnotateTool() {
   }, [])
 
   const pumpTileRenderQueue = useCallback(() => {
-    if (activeScrollRenderPauseRef.current) return
+    if (activeScrollRenderPauseRef.current || pinchActiveRef.current) return
 
     while (
       activeTileRenderCountRef.current < MAX_CONCURRENT_TILE_RENDERS
@@ -1040,61 +994,12 @@ export default function PdfAnnotateTool() {
     if (isDrawingRef.current && activeTool !== 'select' && activeTool !== 'eraser' && activeTool !== 'text' && activeTool !== 'callout' && activeTool !== 'cloud' && activeTool !== 'polygon' && activeTool !== 'measure' && activeTool !== 'textHighlight' && activeTool !== 'textStrikethrough' && activeTool !== 'ocrRegion') {
       const pts = currentPtsRef.current
       if (pts.length > 0) {
-        if (activeTool === 'highlighter') {
-          // Use offscreen canvas for consistent opacity (no stacking at self-intersections)
-          const hlPts = currentPtsRef.current
-          if (hlPts.length >= 2) {
-            const pad = strokeWidth * rs
-            let minX = hlPts[0].x, maxX = hlPts[0].x, minY = hlPts[0].y, maxY = hlPts[0].y
-            for (const p of hlPts) {
-              if (p.x < minX) minX = p.x
-              if (p.x > maxX) maxX = p.x
-              if (p.y < minY) minY = p.y
-              if (p.y > maxY) maxY = p.y
-            }
-            const offX = minX * rs - pad
-            const offY = minY * rs - pad
-            const offW = Math.ceil((maxX - minX) * rs + pad * 2)
-            const offH = Math.ceil((maxY - minY) * rs + pad * 2)
-            if (offW > 0 && offH > 0) {
-              const offscreen = new OffscreenCanvas(offW, offH)
-              const offCtx = offscreen.getContext('2d')
-              if (offCtx) {
-                offCtx.strokeStyle = color
-                offCtx.lineWidth = strokeWidth * rs
-                offCtx.lineCap = 'butt'
-                offCtx.lineJoin = 'bevel'
-                offCtx.beginPath()
-                offCtx.moveTo(hlPts[0].x * rs - offX, hlPts[0].y * rs - offY)
-                for (let i = 1; i < hlPts.length; i++) {
-                  offCtx.lineTo(hlPts[i].x * rs - offX, hlPts[i].y * rs - offY)
-                }
-                offCtx.stroke()
-                actCtx.save()
-                actCtx.globalAlpha = 0.4
-                actCtx.drawImage(offscreen, offX, offY)
-                actCtx.restore()
-              }
-            }
-          }
-        } else if (activeTool === 'pencil') {
-          const livePts = currentPtsRef.current
-          const livePressure = currentPressureRef.current
-          if (livePts.length >= 2) {
-            const inputPts = livePts.map((p, i) => [
-              p.x * rs,
-              p.y * rs,
-              livePressure[i] ?? 0.5,
-            ] as [number, number, number])
-            const hasTruePressure = livePressure.some(p => p !== 0.5 && p !== 0)
-            renderFreehandStroke(actCtx, inputPts, {
-              size: strokeWidth * rs * 2,
-              simulatePressure: !hasTruePressure,
-              last: false,
-              color,
-              opacity: opacity / 100,
-            })
-          }
+        if (activeTool === 'highlighter' || activeTool === 'pencil') {
+          actCtx.save()
+          actCtx.strokeStyle = actCtx.fillStyle = color
+          actCtx.globalAlpha = activeTool === 'highlighter' ? 0.4 : opacity / 100
+          drawInk(actCtx, pts, currentPressureRef.current, rs, strokeWidth, activeTool === 'highlighter')
+          actCtx.restore()
         } else {
           const inProgress: Annotation = {
             id: '_progress', type: activeTool as Annotation['type'],
@@ -1217,57 +1122,18 @@ export default function PdfAnnotateTool() {
       actCtx.restore()
     }
 
-    // In-progress textbox creation
-    if (isDrawingRef.current && activeTool === 'text') {
-      const pts = currentPtsRef.current
-      if (pts.length >= 2) {
+    if (isDrawingRef.current && TEXT_TYPES.has(activeTool) && currentPtsRef.current.length >= 2) {
+      const [a, b] = currentPtsRef.current
+      const dims = pageDimsMap.current.get(pageNum)
+      if (dims) {
+        const { points: [p], width, height } = placeTextBox(a, b, dims)
         actCtx.save()
-        actCtx.strokeStyle = '#3B82F6'
-        actCtx.lineWidth = 1.5
-        actCtx.setLineDash([4, 3])
-        const x = Math.min(pts[0].x, pts[1].x) * rs
-        const y = Math.min(pts[0].y, pts[1].y) * rs
-        const w = Math.abs(pts[1].x - pts[0].x) * rs
-        const h = Math.abs(pts[1].y - pts[0].y) * rs
-        actCtx.strokeRect(x, y, w, h)
-        actCtx.setLineDash([])
-        actCtx.restore()
-      }
-    }
-
-    // In-progress callout box creation
-    if (isDrawingRef.current && activeTool === 'callout' && !calloutArrowDragRef.current) {
-      const pts = currentPtsRef.current
-      if (pts.length >= 2) {
-        actCtx.save()
-        actCtx.strokeStyle = '#3B82F6'
-        actCtx.lineWidth = 1.5
-        actCtx.setLineDash([4, 3])
-        const x = Math.min(pts[0].x, pts[1].x) * rs
-        const y = Math.min(pts[0].y, pts[1].y) * rs
-        const w = Math.abs(pts[1].x - pts[0].x) * rs
-        const h = Math.abs(pts[1].y - pts[0].y) * rs
-        actCtx.strokeRect(x, y, w, h)
-        actCtx.setLineDash([])
-        actCtx.restore()
-      }
-    }
-
-    // Callout arrow drag preview
-    if (calloutArrowDragRef.current && selectedAnnId) {
-      const ann = getAnnotation(selectedAnnId)
-      if (ann && ann.type === 'callout' && ann.width && ann.height) {
-        const tip = calloutArrowDragRef.current.tipPt
-        const origin = nearestPointOnRect(ann.points[0].x, ann.points[0].y, ann.width, ann.height, tip.x, tip.y)
-        actCtx.save()
-        actCtx.strokeStyle = '#000000'
-        actCtx.lineWidth = 1.5 * rs
-        actCtx.setLineDash([4, 3])
-        actCtx.beginPath()
-        actCtx.moveTo(origin.x * rs, origin.y * rs)
-        actCtx.lineTo(tip.x * rs, tip.y * rs)
-        actCtx.stroke()
-        actCtx.setLineDash([])
+        actCtx.strokeStyle = '#0d9488'
+        actCtx.fillStyle = 'rgba(20,184,166,0.08)'
+        actCtx.lineWidth = 1.5 * rs / zoomRef.current
+        actCtx.setLineDash([5 * rs / zoomRef.current, 3 * rs / zoomRef.current])
+        actCtx.fillRect(p.x * rs, p.y * rs, width * rs, height * rs)
+        actCtx.strokeRect(p.x * rs, p.y * rs, width * rs, height * rs)
         actCtx.restore()
       }
     }
@@ -1374,8 +1240,9 @@ export default function PdfAnnotateTool() {
   const renderLoop = useCallback(() => {
     rafRunningRef.current = false
     const ap = activePageRef.current
-    drawActiveStroke(ap)
-  }, [drawActiveStroke])
+    if (activeTool === 'eraser') redrawPage(ap)
+    else drawActiveStroke(ap)
+  }, [activeTool, drawActiveStroke, redrawPage])
 
   const scheduleRender = useCallback(() => {
     if (!rafRunningRef.current) {
@@ -1388,7 +1255,9 @@ export default function PdfAnnotateTool() {
 
   const pushHistory = useCallback((next: PageAnnotations) => {
     const h = historyRef.current.slice(0, historyIdxRef.current + 1)
-    h.push(structuredClone(next))
+    // Edits replace the affected page and annotation. Share immutable
+    // snapshots so a single edit never copies unrelated ink or images.
+    h.push(next)
     if (h.length > MAX_HISTORY) h.shift()
     historyRef.current = h
     historyIdxRef.current = h.length - 1
@@ -1406,14 +1275,20 @@ export default function PdfAnnotateTool() {
   }, [annotations, pushHistory])
 
   const updateAnnotation = useCallback((id: string, update: Partial<Annotation>, pageNum?: number) => {
-    // Same rationale as commitAnnotation: pushHistory outside to avoid StrictMode double-invoke.
     const page = pageNum ?? activePageRef.current
+    const dims = pageDimsMap.current.get(page)
+    const editing = id === editingTextIdRef.current
     const next = {
       ...annotations,
-      [page]: (annotations[page] || []).map(a => a.id === id ? { ...a, ...update } : a),
+      [page]: (annotations[page] || []).map(a => {
+        if (a.id !== id) return a
+        const changed = { ...a, ...update }
+        if (!dims || !TEXT_TYPES.has(a.type) || update.points || update.arrows) return changed
+        return fitTextBox(changed, dims, editing ? editOrigin.current?.height : a.height)
+      }),
     }
     setAnnotations(next)
-    pushHistory(next)
+    if (!editing) pushHistory(next)
   }, [annotations, pushHistory])
 
   // Updates an annotation without adding a history step — used for transient
@@ -1437,24 +1312,24 @@ export default function PdfAnnotateTool() {
   const undo = useCallback(() => {
     if (historyIdxRef.current <= 0) return
     historyIdxRef.current--
-    setAnnotations(structuredClone(historyRef.current[historyIdxRef.current]))
+    setAnnotations(historyRef.current[historyIdxRef.current])
     forceRender(v => v + 1)
     setSelectedAnnId(null)
     setSelectedAnnIds(new Set())
     setEditingTextId(null)
-    requestAnimationFrame(() => redrawAllRef.current())
+    editingTextIdRef.current = null
     addToast({ type: 'info', message: 'Undone', duration: 1000 })
   }, [addToast])
 
   const redo = useCallback(() => {
     if (historyIdxRef.current >= historyRef.current.length - 1) return
     historyIdxRef.current++
-    setAnnotations(structuredClone(historyRef.current[historyIdxRef.current]))
+    setAnnotations(historyRef.current[historyIdxRef.current])
     forceRender(v => v + 1)
     setSelectedAnnId(null)
     setSelectedAnnIds(new Set())
     setEditingTextId(null)
-    requestAnimationFrame(() => redrawAllRef.current())
+    editingTextIdRef.current = null
     addToast({ type: 'info', message: 'Redone', duration: 1000 })
   }, [addToast])
 
@@ -1470,37 +1345,35 @@ export default function PdfAnnotateTool() {
     const next = alignAnnotations(selectedAnnIds, annotations, page, alignment)
     setAnnotations(next)
     pushHistory(next)
-    requestAnimationFrame(() => redrawAll())
   }, [selectedAnnIds, annotations, pushHistory, redrawAll])
 
   // ── Text editing ─────────────────────────────────────
 
   const commitTextEditing = useCallback((preserveSelection = true) => {
-    if (!editingTextId) return
-    const text = editingTextValue.trim()
-    if (text) {
-      lastCommittedTextRef.current = { id: editingTextId, text }
-      // Auto-grow height to fit content (only grow, never shrink to respect manual resizing)
-      const ann = getAnnotation(editingTextId)
-      const update: Partial<Annotation> = { text }
-      if (ann && (ann.type === 'text' || ann.type === 'callout')) {
-        const newHeight = computeTextBoxHeight({ ...ann, text }, DEFAULT_TEXTBOX_H)
-        if (newHeight > (ann.height || 0)) {
-          update.height = newHeight
-        }
-      }
-      updateAnnotation(editingTextId, update)
-      if (!preserveSelection) setSelectedAnnId(null)
-    } else {
-      removeAnnotation(editingTextId)
-      setSelectedAnnId(null)
-    }
+    const id = editingTextIdRef.current
+    if (!id) return
+    const page = findAnnotationPage(id)
+    const ann = page && getAnnotation(id, page)
+    const before = editOrigin.current
     editingTextIdRef.current = null
+    editOrigin.current = null
     setEditingTextId(null)
-    setEditingTextValue('')
-    // Redraw to show canvas-drawn text again
-    redrawPage(activePageRef.current)
-  }, [editingTextId, editingTextValue, updateAnnotation, removeAnnotation, redrawPage, getAnnotation])
+    if (ann && page) {
+      if (!ann.text?.trim()) {
+        const next = { ...annotations, [page]: annotations[page].filter(a => a.id !== id) }
+        setAnnotations(next)
+        if (before?.text) pushHistory(next)
+        setSelectedAnnId(null)
+      } else if (before !== ann) {
+        if (ann.height && textLayout(ann).height > ann.height + 1) {
+          addToast({ type: 'warning', message: 'Some text extends past the page. Widen the box or reduce the font size before exporting.' })
+        }
+        // Keep typing, reflow, formatting and arrow changes in one undo step.
+        pushHistory(annotations)
+      }
+    }
+    if (!preserveSelection) setSelectedAnnId(null)
+  }, [annotations, findAnnotationPage, getAnnotation, pushHistory, addToast])
 
   const navigateToPage = useCallback((page: number | ((p: number) => number)) => {
     if (editingTextId) commitTextEditing(false)
@@ -1514,39 +1387,52 @@ export default function PdfAnnotateTool() {
   }, [editingTextId, commitTextEditing])
 
   const enterEditMode = useCallback((annId: string) => {
-    // Clear pending blur timeout to prevent race condition
-    if (blurTimeoutRef.current) {
-      clearTimeout(blurTimeoutRef.current)
-      blurTimeoutRef.current = null
-    }
-    const page = activePageRef.current
-    const ann = (annotations[page] || []).find(a => a.id === annId)
-    if (!ann || (ann.type !== 'text' && ann.type !== 'callout')) return
+    const page = findAnnotationPage(annId)
+    if (!page) return
+    const ann = getAnnotation(annId, page)
+    if (!ann || !TEXT_TYPES.has(ann.type)) return
+    activePageRef.current = page
+    editOrigin.current = ann
     setEditingTextId(annId)
     editingTextIdRef.current = annId
-    // Use last committed text if re-entering the same annotation in the same tick (stale state workaround)
-    const committed = lastCommittedTextRef.current
-    const textValue = (committed && committed.id === annId) ? committed.text : (ann.text || '')
-    setEditingTextValue(textValue)
-    lastCommittedTextRef.current = null
     setSelectedAnnId(annId)
-    // Sync formatting state from annotation
+    setSelectedArrowIdx(null)
+    setFontFamily(ann.fontFamily || 'Arial')
+    setFontSize(ann.fontSize || DEFAULT_FONT_SIZE)
+    setColor(ann.color)
+    setOpacity(Math.round(ann.opacity * 100))
+    if (ann.type === 'callout') {
+      setCalloutBorder(ann.borderColor ?? ann.color)
+      setCalloutFill(ann.backgroundColor)
+    }
     setBold(ann.bold || false)
     setItalic(ann.italic || false)
     setUnderline(ann.underline || false)
     setStrikethrough(ann.strikethrough || false)
-    setTextBgColor(ann.backgroundColor || null)
+    if (ann.type === 'text') setTextBgColor(ann.backgroundColor || null)
     setLineSpacing(ann.lineHeight || 1.3)
     setTextAlign(ann.textAlign || 'left')
     setSuperscript(ann.superscript || false)
     setSubscript(ann.subscript || false)
     setListType(ann.listType || 'none')
-    // Auto-focus textarea & redraw to hide canvas text
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus({ preventScroll: true })
-      redrawPage(activePageRef.current)
-    })
-  }, [annotations, redrawPage])
+  }, [getAnnotation, findAnnotationPage])
+
+  const refocusText = useCallback(() => {
+    textareaRef.current?.focus({ preventScroll: true })
+  }, [])
+
+  // Keep controls inside the edit session. Commit before other controls
+  // execute, including switching tools, exporting and navigating pages.
+  useEffect(() => {
+    if (!editingTextId) return
+    const outside = (e: PointerEvent) => {
+      const el = e.target as Element
+      if (el.closest('[data-text-controls], .active-canvas')) return
+      commitTextEditing()
+    }
+    document.addEventListener('pointerdown', outside, true)
+    return () => document.removeEventListener('pointerdown', outside, true)
+  }, [editingTextId, commitTextEditing])
 
   // ── Fit to window ──────────────────────────────────
 
@@ -1584,10 +1470,10 @@ export default function PdfAnnotateTool() {
     const origW = (oldRot === 90 || oldRot === 270) ? dims.height : dims.width
     const origH = (oldRot === 90 || oldRot === 270) ? dims.width : dims.height
 
+    const tp = (p: Point) => rotatePoint(p, oldRot, newRot, origW, origH)
     // Transform annotations on this page to new rotation space
     const pageAnns = annotations[page]
     if (pageAnns && pageAnns.length > 0) {
-      const tp = (p: Point) => rotatePoint(p, oldRot, newRot, origW, origH)
       const transformed = pageAnns.map(ann => {
         const isTextType = ann.type === 'text' || ann.type === 'callout'
         const newPoints = ann.points.map(tp)
@@ -1642,12 +1528,29 @@ export default function PdfAnnotateTool() {
     // Transform measurements on this page
     const pageMeas = measurements[page]
     if (pageMeas && pageMeas.length > 0) {
-      const tp = (p: Point) => rotatePoint(p, oldRot, newRot, origW, origH)
       setMeasurements(prev => ({
         ...prev,
         [page]: pageMeas.map(m => ({ ...m, startPt: tp(m.startPt), endPt: tp(m.endPt) })),
       }))
     }
+
+    setPolyMeasurements(prev => !prev[page]?.length ? prev : {
+      ...prev, [page]: prev[page].map(m => ({ ...m, points: m.points.map(tp) })),
+    })
+    setCountGroups(prev => !prev[page]?.length ? prev : {
+      ...prev, [page]: prev[page].map(group => ({ ...group, points: group.points.map(tp) })),
+    })
+    setStickyNotes(prev => !prev[page]?.length ? prev : {
+      ...prev, [page]: prev[page].map(note => ({ ...note, point: tp(note.point) })),
+    })
+    setCropRegions(prev => {
+      const region = prev[page]
+      if (!region) return prev
+      const a = tp(region), b = tp({ x: region.x + region.w, y: region.y + region.h })
+      return { ...prev, [page]: {
+        x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y),
+      } }
+    })
 
     // Clear text selection and in-progress state
     setSelectTextToolbar(null)
@@ -1667,24 +1570,28 @@ export default function PdfAnnotateTool() {
     // Mark page as not rendered so it gets re-rendered with new rotation
     renderedPagesRef.current.delete(page)
     pageRenderScaleRef.current.delete(page)
-    // Re-fetch dimensions — the dimsReady change will trigger the observer to re-render
-    if (pdfFile) {
-      getAllPageDimensions(pdfFile, 1, { ...pageRotations, [page]: newRot }).then(allDims => {
-        const newPageDims = allDims.get(page)
-        if (newPageDims) {
-          pageDimsMap.current.set(page, newPageDims)
-          let maxW = 0
-          for (const d of pageDimsMap.current.values()) {
-            if (d.width > maxW) maxW = d.width
-          }
-          maxCanvasWidthRef.current = maxW
-        }
-        setDimsReady(v => v + 1)
-      }).catch(() => {})
-    }
+    // A quarter turn swaps the two known dimensions, even for mixed-size PDFs.
+    const sideways = newRot === 90 || newRot === 270
+    pageDimsMap.current.set(page, { width: sideways ? origH : origW, height: sideways ? origW : origH })
+    let maxWidth = 0
+    for (const d of pageDimsMap.current.values()) maxWidth = Math.max(maxWidth, d.width)
+    maxCanvasWidthRef.current = maxWidth
+    setDimsReady(v => v + 1)
   }, [pageRotations, annotations, measurements, pdfFile])
 
   // ── PDF loading ──────────────────────────────────────
+
+  const loadIdRef = useRef(0)
+  const [loadingFile, setLoadingFile] = useState(false)
+  useEffect(() => () => {
+    ++loadIdRef.current
+    ocrAbortRef.current?.abort()
+    cancelAnimationFrame(rafIdRef.current)
+    for (const grid of pageTileGridsRef.current.values()) teardownTileGrid(grid)
+    for (const grid of pendingOldTileGridsRef.current.values()) teardownTileGrid(grid)
+    for (const refs of pageRefsMap.current.values()) cancelCanvasRender(refs.pdfCanvas)
+    if (pdfFileRef.current) removePDFFromCache(pdfFileRef.current.id)
+  }, [])
 
   const handleFiles = useCallback(async (files: File[]) => {
     const file = files[0]
@@ -1693,10 +1600,36 @@ export default function PdfAnnotateTool() {
     if (Object.values(annotations).some(a => a.length > 0)) {
       if (!confirm('You have unsaved annotations. Load a new PDF and discard them?')) return
     }
+    const loadId = ++loadIdRef.current
     setLoadError(null)
+    setLoadingFile(true)
+    let pendingId: string | undefined
     try {
-      const pdf = await loadPDFFile(file)
-      setPdfFile(pdf)
+      let pdf = await loadPDFFile(file)
+      pendingId = pdf.id
+      let doc = await getPDFDocument(pdf)
+      // PDF.js already parsed the Info dictionary. Ordinary PDFs need no
+      // second file read or pdf-lib parse to check for a review payload.
+      const [hash, embedded] = await Promise.all([
+        computeFileHash(file),
+        doc.getMetadata().then(({ info }) => readReviewData(info)).catch(() => null),
+      ])
+      if (loadId !== loadIdRef.current) return
+      if (embedded?.separateAppearance) {
+        const base = await removeReviewAppearance(file, embedded)
+        removePDFFromCache(pdf.id)
+        pdf = await loadPDFFile(base)
+        pendingId = pdf.id
+        doc = await getPDFDocument(pdf)
+      }
+      const saved = embedded ? null : loadSession()
+      const session = saved && saved.file.fileName === file.name && saved.file.fileSize === file.size
+        && (!saved.fileHash || saved.fileHash === hash) ? saved : null
+      const restoredRotations = embedded?.pageRotations ?? session?.pageRotations
+      const dims = await getAllPageDimensions(pdf, 1, restoredRotations)
+      if (loadId !== loadIdRef.current) return
+      pendingId = undefined
+      setPdfFile({ ...pdf, size: file.size })
       setCurrentPage(1)
       setAnnotations({})
       historyRef.current = [{}]
@@ -1705,10 +1638,20 @@ export default function PdfAnnotateTool() {
       setThumbnails({})
       loadingThumbs.current.clear()
       setSelectedThumbPage(null)
-      setPageRotations({})
+      // Store absolute orientations so native PDF rotation is applied once.
+      const orientations: Record<number, number> = {}
+      for (const [page, dim] of dims) {
+        if (dim.rotation || restoredRotations?.[page] === 0) orientations[page] = dim.rotation
+      }
+      setPageRotations(orientations)
       setSelectedAnnId(null)
       setEditingTextId(null)
       setMeasurements({})
+      setPolyMeasurements({})
+      setCountGroups({})
+      setCommentThreads([])
+      setStickyNotes({})
+      setCropRegions({})
       setCalibration({ pixelsPerUnit: null, unit: 'in' })
       setSelectedMeasureId(null)
       measureStartRef.current = null
@@ -1743,22 +1686,15 @@ export default function PdfAnnotateTool() {
       lastScrollTopRef.current = 0
       scrollIdleCenterPageRef.current = 1
       activePageRef.current = 1
-      // Compute page dimensions for all pages
-      // Use scale=1 for CSS-pixel layout dimensions; the pixel buffer is rendered at
-      // RENDER_SCALE * zoom separately in renderSinglePage
-      const dims = await getAllPageDimensions(pdf, 1)
       pageDimsMap.current = dims
       let maxW = 0
-      for (const d of dims.values()) {
-        if (d.width > maxW) maxW = d.width
-      }
+      for (const d of dims.values()) maxW = Math.max(maxW, d.width)
       maxCanvasWidthRef.current = maxW
       setDimsReady(v => v + 1)
-
+      setBookmarks([])
+      fileHashRef.current = hash
       // Load PDF bookmarks/outline
-      try {
-        const pdfBytes = await pdf.file.arrayBuffer()
-        const doc = await import('pdfjs-dist').then(m => m.getDocument({ data: new Uint8Array(pdfBytes) }).promise)
+      void (async () => {
         const outline = await doc.getOutline()
         if (outline && outline.length > 0) {
           const bms: { title: string; pageNum: number; children: { title: string; pageNum: number }[] }[] = []
@@ -1783,44 +1719,32 @@ export default function PdfAnnotateTool() {
             }
             bms.push({ title: item.title, pageNum, children })
           }
-          setBookmarks(bms)
-        } else {
-          setBookmarks([])
+          if (loadId === loadIdRef.current) setBookmarks(bms)
         }
-        doc.destroy()
-      } catch { setBookmarks([]) }
+      })().catch(() => { /* outline is optional */ })
 
-      // Compute file hash for session matching
-      const hash = await computeFileHash(file)
-      fileHashRef.current = hash
-
-      // Check for embedded annotation metadata (from "For Review" exports)
-      try {
-        const embeddedBytes = new Uint8Array(await pdf.file.arrayBuffer())
-        const embedded = await extractAnnotationData(embeddedBytes)
-        if (embedded?.version === 1 && embedded.annotations) {
-          setAnnotations(embedded.annotations as PageAnnotations)
-          if (embedded.measurements) setMeasurements(embedded.measurements as Record<number, Measurement[]>)
-          if (embedded.pageRotations) setPageRotations(embedded.pageRotations)
-          if (embedded.calibration) setCalibration(embedded.calibration as CalibrationState)
-          if (embedded.commentThreads) setCommentThreads(embedded.commentThreads as CommentThread[])
-          if (embedded.stickyNotes) setStickyNotes(embedded.stickyNotes as Record<number, StickyNote[]>)
-          if (embedded.polyMeasurements) setPolyMeasurements(embedded.polyMeasurements as Record<number, PolyMeasurement[]>)
-          if (embedded.countGroups) setCountGroups(embedded.countGroups as Record<number, CountGroup[]>)
-          historyRef.current = [structuredClone(embedded.annotations as PageAnnotations)]
-          historyIdxRef.current = 0
-          addToast({ type: 'success', message: `Restored ${Object.values(embedded.annotations as PageAnnotations).flat().length} annotations from review PDF` })
-          return
+      if (embedded) {
+        setAnnotations(embedded.annotations as PageAnnotations)
+        if (embedded.measurements) setMeasurements(embedded.measurements as Record<number, Measurement[]>)
+        if (embedded.cropRegions) setCropRegions(embedded.cropRegions)
+        if (embedded.layers?.length) {
+          setLayers(embedded.layers)
+          setActiveLayerId(embedded.layers.find(l => l.visible)?.id ?? 'default')
         }
-      } catch { /* no embedded data or parse error — fall through to session restore */ }
+        if (embedded.calibration) setCalibration(embedded.calibration as CalibrationState)
+        if (embedded.commentThreads) setCommentThreads(embedded.commentThreads as CommentThread[])
+        if (embedded.stickyNotes) setStickyNotes(embedded.stickyNotes as Record<number, StickyNote[]>)
+        if (embedded.polyMeasurements) setPolyMeasurements(embedded.polyMeasurements as Record<number, PolyMeasurement[]>)
+        if (embedded.countGroups) setCountGroups(embedded.countGroups as Record<number, CountGroup[]>)
+        historyRef.current = [embedded.annotations as PageAnnotations]
+        historyIdxRef.current = 0
+        addToast({ type: 'success', message: `Restored ${Object.values(embedded.annotations as PageAnnotations).flat().length} annotations from review PDF` })
+        return
+      }
 
-      // Restore session if file matches
-      const session = loadSession()
-      const hashMatch = !session?.fileHash || session.fileHash === hash
-      if (session?.version === 1 && session.file.fileName === file.name && session.file.fileSize === file.size && hashMatch) {
+      if (session) {
         setAnnotations(session.annotations as PageAnnotations)
         setMeasurements(session.measurements as Record<number, Measurement[]>)
-        setPageRotations(session.pageRotations)
         setCalibration(session.calibration as CalibrationState)
         setZoom(session.zoom)
         setCurrentPage(session.currentPage)
@@ -1856,14 +1780,17 @@ export default function PdfAnnotateTool() {
           setLayers(session.layers as AnnotationLayer[])
         }
         if (session.activeLayerId) setActiveLayerId(session.activeLayerId)
-        historyRef.current = [structuredClone(session.annotations as PageAnnotations)]
+        historyRef.current = [session.annotations as PageAnnotations]
         historyIdxRef.current = 0
         pendingScrollRef.current = { scrollTop: session.scrollTop, scrollLeft: session.scrollLeft }
         restoringSessionRef.current = true
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unknown error'
-      setLoadError(`Failed to load PDF: ${msg}`)
+      if (loadId === loadIdRef.current) setLoadError(`Failed to load PDF: ${msg}`)
+    } finally {
+      if (pendingId) removePDFFromCache(pendingId)
+      if (loadId === loadIdRef.current) setLoadingFile(false)
     }
   }, [annotations])
 
@@ -1937,7 +1864,10 @@ export default function PdfAnnotateTool() {
     if (loadingThumbs.current.has(pageNum) || !pdfFile) return
     loadingThumbs.current.add(pageNum)
     try {
-      const thumb = await generateThumbnail(pdfFile, pageNum, 300)
+      const rotation = pageRotationsRef.current[pageNum] ?? 0
+      const thumb = await generateThumbnail(pdfFile, pageNum, 300, 0.7, true, rotation)
+      if (rotation !== (pageRotationsRef.current[pageNum] ?? 0)) return
+      if (pdfFileRef.current !== pdfFile) return
       setThumbnails(prev => ({ ...prev, [pageNum]: thumb }))
     } catch {
       loadingThumbs.current.delete(pageNum)
@@ -1966,22 +1896,8 @@ export default function PdfAnnotateTool() {
         progressiveTileMinAxisPx: PROGRESSIVE_TILE_MIN_AXIS_PX,
       })
 
-      if (!needsTiling) {
-        // On high-zoom -> low-zoom transitions, drop old tile buffers before
-        // rasterizing the new base canvas. The existing base canvas stays
-        // visible while the sharper low-zoom render finishes.
-        const existing = pageTileGridsRef.current.get(pageNum)
-        if (existing) {
-          teardownTileGrid(existing)
-          pageTileGridsRef.current.delete(pageNum)
-        }
-        const pendingOld = pendingOldTileGridsRef.current.get(pageNum)
-        if (pendingOld) {
-          teardownTileGrid(pendingOld)
-          pendingOldTileGridsRef.current.delete(pageNum)
-        }
-      }
-
+      // Leave the prior image in place until the replacement is complete.
+      if (needsTiling) cancelCanvasRender(refs.pdfCanvas)
       const baseRs = Math.min(requestedRs, maxRs)
 
       const syncCanvasLayout = (canvasWidth: number, canvasHeight: number): void => {
@@ -2017,7 +1933,11 @@ export default function PdfAnnotateTool() {
       }
 
       const renderBaseCanvas = async (): Promise<void> => {
-        await renderPageToCanvas(pdfFile, pageNum, refs.pdfCanvas, baseRs, rotation)
+        await renderPageToCanvas(pdfFile, pageNum, refs.pdfCanvas, baseRs, rotation, true)
+        for (const grids of [pageTileGridsRef.current, pendingOldTileGridsRef.current]) {
+          teardownTileGrid(grids.get(pageNum))
+          grids.delete(pageNum)
+        }
         restoreCanvasForRender(refs.pdfCanvas)
         syncCanvasLayout(refs.pdfCanvas.width, refs.pdfCanvas.height)
         rememberReadablePage(pageNum)
@@ -2026,7 +1946,7 @@ export default function PdfAnnotateTool() {
       if (needsTiling && dims) {
         // Do not block first visible tiles behind a large capped full-page
         // fallback render. Size the interaction layers now; tiles paint
-        // immediately, and the fallback pdf-canvas fills in behind them.
+        // immediately, with the previous surface visible during the transition.
         prepareOverlayCanvases()
       } else {
         await renderBaseCanvas()
@@ -2064,6 +1984,9 @@ export default function PdfAnnotateTool() {
           //    observer is disconnected so it stops queueing new
           //    tile renders that would waste work at the old scale.
           if (existing) {
+            for (const tile of existing.tiles) {
+              if (!tile.rendered) releaseTile(tile)
+            }
             existing.observer?.disconnect()
             existing.observer = null
             pendingOldTileGridsRef.current.set(pageNum, existing)
@@ -2111,9 +2034,10 @@ export default function PdfAnnotateTool() {
             let completedRenders = 0
             let oldGridTornDown = false
             const tryTeardownPendingOld = (): void => {
-              if (oldGridTornDown) return
+              if (oldGridTornDown || pageTileGridsRef.current.get(pageNum) !== grid) return
               if (scheduledRenders === 0 || completedRenders < scheduledRenders) return
               oldGridTornDown = true
+              if (refs.pdfCanvas.width) collapseCanvasForRelease(refs.pdfCanvas)
               const pending = pendingOldTileGridsRef.current.get(pageNum)
               if (pending) {
                 teardownTileGrid(pending)
@@ -2129,7 +2053,7 @@ export default function PdfAnnotateTool() {
               scheduledRenders++
               enqueueTileRender(async () => {
                 if (tile.renderToken !== renderToken || !tile.queued || (!tile.inRenderWindow && shouldReleaseTileWhenInactive(pageNum, tile))) {
-                  tile.queued = false
+                  if (tile.renderToken === renderToken) tile.queued = false
                   completedRenders++
                   tryTeardownPendingOld()
                   return
@@ -2169,6 +2093,9 @@ export default function PdfAnnotateTool() {
 
             const obs = new IntersectionObserver(
               entries => {
+                if (pageTileGridsRef.current.get(pageNum) !== grid) return
+                const viewport = scrollEl.getBoundingClientRect()
+                const jobs: { tile: PageTile; priority: number }[] = []
                 for (const entry of entries) {
                   const touchedAt = performance.now()
                   const el = entry.target as HTMLCanvasElement
@@ -2183,51 +2110,28 @@ export default function PdfAnnotateTool() {
                     continue
                   }
 
-                  const rootTop = entry.rootBounds?.top ?? scrollEl.getBoundingClientRect().top
+                  const rect = entry.boundingClientRect
+                  const visible = rect.bottom > viewport.top && rect.top < viewport.bottom
+                    && rect.right > viewport.left && rect.left < viewport.right
                   const priority = getTileRenderPriority({
                     pageNum,
-                    activePage: activePageRef.current,
-                    rootTop,
-                    tileTop: entry.boundingClientRect.top,
+                    activePage: currentPageRef.current,
+                    rootTop: viewport.top,
+                    tileTop: rect.top,
                     row: tile.row,
                     col: tile.col,
                   })
-                  queueTileRender(tile, priority)
+                  jobs.push({ tile, priority: visible ? priority : priority + 1e12 })
                 }
+                // Observer entries cover both axes. Enqueue visible pixels before
+                // prefetch work, without an extra layout scan of every tile.
+                jobs.sort((a, b) => a.priority - b.priority)
+                for (const job of jobs) queueTileRender(job.tile, job.priority)
               },
               { root: scrollEl, rootMargin: `${TILE_RENDER_ROOT_MARGIN_PX}px` },
             )
             grid.observer = obs
             for (const tile of grid.tiles) obs.observe(tile.canvas)
-
-            requestAnimationFrame(() => {
-              if (pageTileGridsRef.current.get(pageNum) !== grid) return
-              const rootRect = scrollEl.getBoundingClientRect()
-              const renderTop = rootRect.top - TILE_RENDER_ROOT_MARGIN_PX
-              const renderBottom = rootRect.bottom + TILE_RENDER_ROOT_MARGIN_PX
-              const visibleTiles = grid.tiles
-                .map(tile => ({ tile, rect: tile.canvas.getBoundingClientRect() }))
-                .filter(({ rect }) => rect.bottom >= renderTop && rect.top <= renderBottom)
-                .map(({ tile, rect }) => ({
-                  tile,
-                  priority: getTileRenderPriority({
-                    pageNum,
-                    activePage: activePageRef.current,
-                    rootTop: rootRect.top,
-                    tileTop: rect.top,
-                    row: tile.row,
-                    col: tile.col,
-                  }),
-                }))
-                .sort((a, b) => a.priority - b.priority)
-
-              const touchedAt = performance.now()
-              for (const { tile, priority } of visibleTiles) {
-                tile.inRenderWindow = true
-                tile.lastTouchedAt = touchedAt
-                queueTileRender(tile, priority)
-              }
-            })
           } else {
             void renderBaseCanvas().catch((err: unknown) => {
               if (!isRenderingCancelled(err)) renderedPagesRef.current.delete(pageNum)
@@ -2236,10 +2140,6 @@ export default function PdfAnnotateTool() {
 
           pageTileGridsRef.current.set(pageNum, grid)
         }
-      } else {
-        // Not tiling — any grid left over from a higher zoom was already
-        // released before the base canvas render to avoid a transient
-        // high-memory overlap.
       }
     } catch (err: unknown) {
       // A newer renderSinglePage call cancelled this one via renderPageToCanvas —
@@ -2268,7 +2168,7 @@ export default function PdfAnnotateTool() {
 
   // Stable thumbnail callbacks — required for React.memo(ThumbnailItem) to skip re-renders
   const handleThumbVisible = useCallback((pageNum: number) => { loadThumbnail(pageNum) }, [loadThumbnail])
-  const handleThumbClick = useCallback((pageNum: number) => { navigateToPage(pageNum) }, [navigateToPage])
+  const handleThumbClick = useStableCallback((pageNum: number) => navigateToPage(pageNum))
 
   // Set up IntersectionObserver once dims are ready
   useEffect(() => {
@@ -2295,7 +2195,7 @@ export default function PdfAnnotateTool() {
     for (const [, refs] of pageRefsMap.current) {
       obs.observe(refs.container)
     }
-    const initialRenderRaf = requestAnimationFrame(renderPagesInProtectedWindow)
+    const initialRenderRaf = requestAnimationFrame(() => renderPagesInProtectedWindow())
 
     // Restore scroll from session or fit to window on initial load only
     if (restoringSessionRef.current) {
@@ -2342,39 +2242,37 @@ export default function PdfAnnotateTool() {
     startZoom: pinchStartZoomRef.current,
   }), [pinchOriginRef, pinchStartMidClientRef, pinchStartScrollRef, pinchStartZoomRef])
 
-  // Pinch commit: runs synchronously AFTER React has updated the DOM with the
-  // new zoom (layout wrapper size, inner transform) but BEFORE the browser
-  // paints. Clears the gesture transform and applies the final scroll in the
-  // same frame, so the user never sees an intermediate state between the CSS
-  // transform preview and the React-owned final layout.
+  const getPinchFrame = useCallback((x: number, y: number, target: number) => {
+    const b = pinchBoundsRef.current
+    // Match the gesture layer's auto margins even before the page is wide
+    // enough to scroll. Otherwise the first few frames drift, then reverse.
+    const margin = (scale: number) => Math.max(0, (b.clientW - 2 * b.padX - b.naturalW * scale) / 2)
+    const start = pinchStartSnapshot()
+    return pinchFrame(start, x, y, target,
+      maxScroll(b.naturalW, target, 2 * b.padX, b.clientW),
+      maxScroll(b.naturalH, target, 2 * b.padY, b.clientH),
+      margin(target) - margin(start.startZoom))
+  }, [pinchStartSnapshot])
+
+  // Touch page gaps use document units, so the committed layout is the
+  // same uniform scale as the preview, including every page above the anchor.
+  const commitPinch = useCallback((x: number, y: number, target: number) => {
+    const layer = gestureTransformRef.current
+    const el = scrollRef.current
+    if (!layer || !el) return
+    const frame = getPinchFrame(x, y, target)
+    layer.style.transform = ''
+    el.scrollLeft = frame.scrollLeft
+    el.scrollTop = frame.scrollTop
+    zoomRef.current = target
+  }, [getPinchFrame])
+
   useLayoutEffect(() => {
     const commit = pinchCommitRef.current
     if (!commit) return
     pinchCommitRef.current = null
-
-    const gestureEl = gestureTransformRef.current
-    const el = scrollRef.current
-    if (!gestureEl || !el) return
-
-    // Clear the gesture transform — React already committed the new zoom layout.
-    gestureEl.style.transform = ''
-    gestureEl.style.transformOrigin = '0 0'
-
-    // Recompute the bounded scroll at the FINAL zoom from the same gesture-start
-    // snapshot the live frames used. pinchFrame clamps to [0, maxScroll] at the
-    // final zoom; since the last live frame clamped to the same bounds, the
-    // committed scroll equals what's already on screen — no jump, and crossing a
-    // "fit" threshold stays smooth. The cached start origin stays valid because
-    // the touch layout keeps padding constant across zoom (centering is off).
-    const snap = pinchStartSnapshot()
-    const b = pinchBoundsRef.current
-    const limX = maxScroll(b.naturalW, commit.finalZoom, b.padX * 2, b.clientW)
-    const limY = maxScroll(b.naturalH, commit.finalZoom, b.padY * 2, b.clientH)
-    const frame = pinchFrame(snap, commit.finalMidX, commit.finalMidY, commit.finalZoom, limX, limY)
-    el.scrollLeft = frame.scrollLeft
-    el.scrollTop = frame.scrollTop
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [zoom])
+    commitPinch(commit.finalMidX, commit.finalMidY, commit.finalZoom)
+  }, [zoom, commitPinch])
 
   // Re-render all visible pages when zoom changes (for pixel-perfect sharpness at every zoom level)
   useEffect(() => {
@@ -2388,6 +2286,7 @@ export default function PdfAnnotateTool() {
       //   2. single → tile (oversized/progressive page or over cap)
       //   3. tile → single (small page below the progressive threshold)
       //   4. tile → tile at a different scale (rebuild grid)
+      const windowPages = getProtectedPageWindow()
       const pagesToRerender: number[] = []
       for (const pageNum of renderedPagesRef.current) {
         const dims = pageDimsMap.current.get(pageNum)
@@ -2421,13 +2320,19 @@ export default function PdfAnnotateTool() {
         }
       }
       for (const pageNum of pagesToRerender) {
+        // Warm pages are useful at the same zoom. Rebuilding every cached
+        // grid at every zoom step wastes both GPU buffers and worker time.
+        if (!windowPages.has(pageNum) && pageNum !== activePageRef.current) {
+          releasePageResources(pageNum)
+          continue
+        }
         renderedPagesRef.current.delete(pageNum)
         pageRenderScaleRef.current.delete(pageNum)
         renderSinglePage(pageNum)
       }
-    }, 50)
+    }, 150)
     return () => clearTimeout(timer)
-  }, [zoom, pdfFile, renderSinglePage])
+  }, [zoom, pdfFile, renderSinglePage, getProtectedPageWindow, releasePageResources])
 
   // Scroll-based currentPage tracking
   useEffect(() => {
@@ -2461,14 +2366,7 @@ export default function PdfAnnotateTool() {
       rafId = requestAnimationFrame(() => {
         const scrollRect = el.getBoundingClientRect()
         const viewCenterY = scrollRect.top + scrollRect.height / 2
-        let closest = currentPageRef.current
-        let minDist = Infinity
-        for (const [pageNum, refs] of pageRefsMap.current) {
-          const rect = refs.container.getBoundingClientRect()
-          const pageCenterY = rect.top + rect.height / 2
-          const dist = Math.abs(pageCenterY - viewCenterY)
-          if (dist < minDist) { minDist = dist; closest = pageNum }
-        }
+        const closest = closestPage(pageRefsMap.current.size, readPageBounds, viewCenterY)
         if (closest !== currentPageRef.current) {
           setCurrentPage(closest)
         }
@@ -2476,15 +2374,9 @@ export default function PdfAnnotateTool() {
         scheduleResourceCleanup(closest)
       })
     }
-    // Reposition fixed textarea overlay on scroll
-    const onScrollTextOverlay = () => {
-      if (editingTextIdRef.current) setTextOverlayTick(t => t + 1)
-    }
     el.addEventListener('scroll', onScroll, { passive: true })
-    el.addEventListener('scroll', onScrollTextOverlay, { passive: true })
     return () => {
       el.removeEventListener('scroll', onScroll)
-      el.removeEventListener('scroll', onScrollTextOverlay)
       cancelAnimationFrame(rafId)
       if (scrollRenderIdleTimerRef.current !== null) {
         window.clearTimeout(scrollRenderIdleTimerRef.current)
@@ -2500,17 +2392,36 @@ export default function PdfAnnotateTool() {
 
   // ── Re-render annotations ────────────────────────────
 
-  // Full redraw when annotations or measurements change (affects any page)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { redrawAll() }, [annotations, measurements, calibration])
+  // Shared page arrays make edits, drags and undo cheap to invalidate.
+  const previousInk = useRef({ annotations, measurements, polyMeasurements, countGroups, stickyNotes, cropRegions })
+  useLayoutEffect(() => {
+    const prev = previousInk.current
+    previousInk.current = { annotations, measurements, polyMeasurements, countGroups, stickyNotes, cropRegions }
+    for (const page of renderedPagesRef.current) {
+      if (prev.annotations[page] !== annotations[page] || prev.measurements[page] !== measurements[page]
+        || prev.polyMeasurements[page] !== polyMeasurements[page] || prev.countGroups[page] !== countGroups[page]
+        || prev.stickyNotes[page] !== stickyNotes[page] || prev.cropRegions[page] !== cropRegions[page]) {
+        redrawPage(page)
+      }
+    }
+  }, [annotations, measurements, polyMeasurements, countGroups, stickyNotes, cropRegions, redrawPage])
 
-  // Scoped redraw for selection/hover changes (only affects active page)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { redrawPage(activePageRef.current) }, [selectedAnnId, selectedAnnIds, selectedMeasureId, selectedArrowIdx, selectTextToolbar, hoveredAnnId])
+  useEffect(() => { redrawAll() }, [calibration, layers, commentThreads, chatBubbleTarget, findMatches, redrawAll])
 
-  // Redraw all when find matches change (they span all pages)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { redrawAll() }, [findMatches, findIdx, cropRegions])
+  // Clear the old page too when navigating matches or crossing page boundaries.
+  const lastDecorated = useRef(new Set<number>())
+  const matchPage = findMatches[findIdx]?.pageNum
+  useEffect(() => {
+    const pages = new Set([activePageRef.current])
+    if (matchPage) pages.add(matchPage)
+    for (const id of [selectedAnnId, hoveredAnnId, ...selectedAnnIds]) {
+      const page = id && annPageMap.get(id)
+      if (page) pages.add(page)
+    }
+    for (const page of new Set([...lastDecorated.current, ...pages])) redrawPage(page)
+    lastDecorated.current = pages
+  }, [selectedAnnId, selectedAnnIds, selectedMeasureId, selectedArrowIdx, selectTextToolbar, hoveredAnnId,
+    editingTextId, matchPage, findIdx, redrawPage])
 
   // Find & Highlight: navigate to current match page + scroll into view
   const pendingFindNavigationRef = useRef(false)
@@ -2591,41 +2502,34 @@ export default function PdfAnnotateTool() {
     return () => document.removeEventListener('mousedown', handler)
   }, [moreMenuOpen])
 
-  // ── Zoom at viewport center ─────────────────────────
-
+  // Anchor toolbar and wheel zoom to a point on the actual sheet. A raw
+  // scroll ratio also scales the outer margins and desktop page gaps.
+  const zoomAnchor = useRef<{ sheet: HTMLElement; x: number; y: number; fx: number; fy: number } | null>(null)
+  const zoomAtPoint = useCallback((newZoom: number, x: number, y: number) => {
+    if (newZoom === zoomRef.current) return
+    const page = closestPage(pageRefsMap.current.size, readPageBounds, y)
+    const sheet = pageRefsMap.current.get(page)?.container
+    const box = sheet?.getBoundingClientRect()
+    if (sheet && box?.width && box.height) {
+      zoomAnchor.current = { sheet, x, y, fx: (x - box.left) / box.width, fy: (y - box.top) / box.height }
+    }
+    setZoom(newZoom)
+  }, [readPageBounds])
   const zoomAtCenter = useCallback((newZoom: number) => {
     const el = scrollRef.current
     if (!el) { setZoom(newZoom); return }
-    const oldZoom = zoomRef.current
-    if (newZoom === oldZoom) return
-    const centerX = el.clientWidth / 2
-    const centerY = el.clientHeight / 2
-    const contentX = (el.scrollLeft + centerX) / oldZoom
-    const contentY = (el.scrollTop + centerY) / oldZoom
-    setZoom(newZoom)
-    requestAnimationFrame(() => {
-      el.scrollLeft = contentX * newZoom - centerX
-      el.scrollTop = contentY * newZoom - centerY
-    })
-  }, [])
-
-  /** Zoom anchored at an arbitrary viewport point (e.g. pinch midpoint) */
-  const zoomAtPoint = useCallback((newZoom: number, clientX: number, clientY: number) => {
-    const el = scrollRef.current
-    if (!el) { setZoom(newZoom); return }
-    const oldZoom = zoomRef.current
-    if (newZoom === oldZoom) return
     const rect = el.getBoundingClientRect()
-    const vpX = clientX - rect.left
-    const vpY = clientY - rect.top
-    const contentX = (el.scrollLeft + vpX) / oldZoom
-    const contentY = (el.scrollTop + vpY) / oldZoom
-    setZoom(newZoom)
-    requestAnimationFrame(() => {
-      el.scrollLeft = contentX * newZoom - vpX
-      el.scrollTop = contentY * newZoom - vpY
-    })
-  }, [])
+    zoomAtPoint(newZoom, rect.left + el.clientWidth / 2, rect.top + el.clientHeight / 2)
+  }, [zoomAtPoint])
+  useLayoutEffect(() => {
+    const anchor = zoomAnchor.current
+    zoomAnchor.current = null
+    const el = scrollRef.current
+    if (!el || !anchor?.sheet.isConnected) return
+    const box = anchor.sheet.getBoundingClientRect()
+    el.scrollLeft += box.left + box.width * anchor.fx - anchor.x
+    el.scrollTop += box.top + box.height * anchor.fy - anchor.y
+  }, [zoom])
 
   // ── Keyboard shortcuts (extracted to useKeyboardShortcuts) ──
   useKeyboardShortcuts({
@@ -2672,21 +2576,11 @@ export default function PdfAnnotateTool() {
       const oldZoom = zoomRef.current
       const delta = e.deltaY > 0 ? -0.1 : 0.1
       const newZoom = Math.round(Math.max(0.25, Math.min(4.0, oldZoom + delta)) * 100) / 100
-      if (newZoom === oldZoom) return
-      const rect = el.getBoundingClientRect()
-      const cursorX = e.clientX - rect.left
-      const cursorY = e.clientY - rect.top
-      const contentX = (el.scrollLeft + cursorX) / oldZoom
-      const contentY = (el.scrollTop + cursorY) / oldZoom
-      setZoom(newZoom)
-      requestAnimationFrame(() => {
-        el.scrollLeft = contentX * newZoom - cursorX
-        el.scrollTop = contentY * newZoom - cursorY
-      })
+      zoomAtPoint(newZoom, e.clientX, e.clientY)
     }
     el.addEventListener('wheel', handler, { passive: false })
     return () => el.removeEventListener('wheel', handler)
-  }, [])
+  }, [pdfFile, zoomAtPoint])
 
   // ── Middle-mouse pan ────────────────────────────────
 
@@ -2763,7 +2657,6 @@ export default function PdfAnnotateTool() {
     isDrawingRef.current = false
     currentPtsRef.current = []
     eraserModsRef.current = { removed: new Set(), added: [] }
-    calloutArrowDragRef.current = null
     generalDragRef.current = null
     rotationDragRef.current = null
     rubberBandRef.current = null
@@ -2778,11 +2671,10 @@ export default function PdfAnnotateTool() {
     setStraightLineMode(false)
     if (eraserCursorDivRef.current) eraserCursorDivRef.current.style.display = 'none'
     eraserHoverIdsRef.current = new Set()
-    setSelectedAnnId(null)
+    if (!editingTextIdRef.current) setSelectedAnnId(null)
     setSelectedAnnIds(new Set())
     setSelectedArrowIdx(null)
     setSelectedMeasureId(null)
-    // Drop any hover cursor left by the previous tool (e.g. 'move' from select)
     setCanvasCursor(null)
     textHighlightStartRef.current = null
     textHighlightPreviewRectsRef.current = []
@@ -2822,65 +2714,86 @@ export default function PdfAnnotateTool() {
   // ── Close dropdowns on outside click (single shared listener) ──
 
   useEffect(() => {
-    if (!shapesDropdownOpen && !textDropdownOpen && !zoomDropdownOpen && !stampDropdownOpen && !measureDropdownOpen) return
+    if (!shapesDropdownOpen && !zoomDropdownOpen && !stampDropdownOpen && !measureDropdownOpen) return
     const handler = (e: PointerEvent) => {
       const t = e.target as Node
       if (shapesDropdownOpen && shapesDropdownRef.current && !shapesDropdownRef.current.contains(t)) setShapesDropdownOpen(false)
-      if (textDropdownOpen && textDropdownRef.current && !textDropdownRef.current.contains(t)) setTextDropdownOpen(false)
       if (zoomDropdownOpen && zoomDropdownRef.current && !zoomDropdownRef.current.contains(t)) setZoomDropdownOpen(false)
       if (stampDropdownOpen && stampDropdownRef.current && !stampDropdownRef.current.contains(t)) setStampDropdownOpen(false)
       if (measureDropdownOpen && measureDropdownRef.current && !measureDropdownRef.current.contains(t)) setMeasureDropdownOpen(false)
     }
     document.addEventListener('pointerdown', handler)
     return () => document.removeEventListener('pointerdown', handler)
-  }, [shapesDropdownOpen, textDropdownOpen, zoomDropdownOpen, stampDropdownOpen, measureDropdownOpen])
+  }, [shapesDropdownOpen, zoomDropdownOpen, stampDropdownOpen, measureDropdownOpen])
 
   // ── Cache text items for text highlight and find ───────────────
-  // Phase 1: extract embedded text via pdf.js. Phase 2 (OCR): if a page has
-  // no embedded text and find is open, run the bundled OCR engine.
-
+  // Avoid starting hundreds of PDF.js jobs at once. Keep all rotations
+  // out of the search index except the current one for each page.
+  const selectionPage = findOpen ? null : currentPage
   useEffect(() => {
-    if (!pdfFile || (activeTool !== 'textHighlight' && activeTool !== 'textStrikethrough' && activeTool !== 'select' && !findOpen)) return
-    // When find is open, cache ALL pages; otherwise only rendered pages
-    const pagesToCache = findOpen
-      ? Array.from({ length: pdfFile.pageCount }, (_, i) => i + 1)
-      : Array.from(renderedPagesRef.current)
+    if (!pdfFile || (!findOpen && !['select', 'textHighlight', 'textStrikethrough'].includes(activeTool))) return
+    const file = pdfFile
+    let stopped = false
+    let refresh: number | undefined
+    const cache = textItemsCacheRef.current
     const pagesNeedingOcr: { pageNum: number; rotation: number; cacheKey: string }[] = []
-
-    let pending = 0
-    for (const pageNum of pagesToCache) {
-      const rotation = pageRotations[pageNum] || 0
-      const cacheKey = `${pageNum}_${rotation}`
-      if (textItemsCacheRef.current[cacheKey]) continue
-      pending++
-      extractPositionedText(pdfFile, pageNum, rotation).then(result => {
-        // Evict oldest entries if cache grows beyond 200 (safety cap for large multi-rotation PDFs)
-        const keys = Object.keys(textItemsCacheRef.current)
-        if (keys.length >= 200) {
-          const toDelete = keys.slice(0, 50)
-          for (const k of toDelete) delete textItemsCacheRef.current[k]
+    const scan = async () => {
+      const visible = getProtectedPageWindow()
+      const pages = findOpen ? Array.from({ length: file.pageCount }, (_, i) => i + 1) : [...visible]
+      for (const key of Object.keys(cache)) {
+        const [page, rotation] = key.split('_').map(Number)
+        if (rotation !== (pageRotations[page] || 0) || (!findOpen && !visible.has(page))) {
+          delete cache[key]
+          ocrPagesRef.current.delete(key)
         }
-        textItemsCacheRef.current[cacheKey] = result.items
-        if (findOpen) setFindCacheTick(t => t + 1)
-
-        // If page has very little embedded text, queue for OCR fallback
-        // OCR runs when find is open OR when select tool is active (for copy/paste)
-        const needsOcr = findOpen || activeTool === 'select'
-        const totalChars = result.items.reduce((sum, it) => sum + it.text.length, 0)
-        if (totalChars < 20 && needsOcr && !ocrPagesRef.current.has(cacheKey)) {
-          pagesNeedingOcr.push({ pageNum, rotation, cacheKey })
+      }
+      let cursor = 0
+      const extract = async () => {
+        while (!stopped && cursor < pages.length) {
+          const pageNum = pages[cursor++]
+          const rotation = pageRotations[pageNum] || 0
+          const cacheKey = `${pageNum}_${rotation}`
+          if (!cache[cacheKey]) {
+            try {
+              const result = await extractPositionedText(file, pageNum, rotation)
+              if (stopped) return
+              cache[cacheKey] = result.items
+              if (findOpen && refresh === undefined) {
+                refresh = window.setTimeout(() => {
+                  refresh = undefined
+                  setFindCacheTick(t => t + 1)
+                }, 150)
+              }
+            } catch { continue }
+          }
+          if ((findOpen || activeTool === 'select') && !ocrPagesRef.current.has(cacheKey)) {
+            let chars = 0
+            for (const item of cache[cacheKey]) {
+              chars += item.text.length
+              if (chars >= 20) break
+            }
+            if (chars < 20) pagesNeedingOcr.push({ pageNum, rotation, cacheKey })
+          }
         }
-      }).catch(() => {}).finally(() => {
-        pending--
-        // Once all pdf.js extractions are done, kick off OCR for pages that need it
-        const needsOcr = findOpen || activeTool === 'select'
-        if (pending === 0 && pagesNeedingOcr.length > 0 && needsOcr) {
-          runOcrFallback(pagesNeedingOcr)
-        }
-      })
+      }
+      await Promise.all(Array.from({ length: Math.min(3, pages.length) }, extract))
+      if (stopped) return
+      if (refresh !== undefined) {
+        clearTimeout(refresh)
+        setFindCacheTick(t => t + 1)
+      }
+      if (pagesNeedingOcr.length) void runOcrFallback(pagesNeedingOcr)
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pdfFile, activeTool, pageRotations, dimsReady, findOpen])
+    // Let fast scrolling settle before extracting text from transient pages.
+    const timer = window.setTimeout(scan, findOpen ? 0 : ACTIVE_SCROLL_RENDER_IDLE_MS)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+      clearTimeout(refresh)
+      ocrAbortRef.current?.abort()
+      setOcrScanning(false)
+    }
+  }, [pdfFile, activeTool, pageRotations, dimsReady, findOpen, selectionPage, getProtectedPageWindow])
 
   // ── OCR fallback for scanned pages ─────────────────
   const runOcrFallback = useCallback(async (
@@ -2905,8 +2818,6 @@ export default function PdfAnnotateTool() {
       const renderScale = 2.0
       for (const { pageNum, rotation, cacheKey } of pages) {
         if (abort.signal.aborted) break
-        ocrPagesRef.current.add(cacheKey)
-
         try {
           // Render page at 2x for good OCR quality
           await renderPageToCanvas(pdfFile, pageNum, canvas, renderScale, rotation)
@@ -2917,6 +2828,7 @@ export default function PdfAnnotateTool() {
             const result = await recognizeCanvasWithPaddle(canvas, pageNum, renderScale)
             items = result.words
           } catch {
+            if (abort.signal.aborted) break
             const tesseractWorker = await ensureTesseractWorker()
             if (abort.signal.aborted) break
 
@@ -2926,6 +2838,8 @@ export default function PdfAnnotateTool() {
             items = tesseractBlocksToWords(result.data.blocks, renderScale, pageNum)
           }
 
+          if (abort.signal.aborted) break
+          ocrPagesRef.current.add(cacheKey)
           if (items.length > 0) {
             textItemsCacheRef.current[cacheKey] = items
             setFindCacheTick(t => t + 1)
@@ -2958,26 +2872,13 @@ export default function PdfAnnotateTool() {
     }
   }, [activeTool])
 
-  // ── Focus textarea when editing ──────────────────────
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!editingTextId) return
-    // Retry focus — the fixed-position textarea may not render on the exact same
-    // render cycle if useMemo/IIFE dependencies resolve asynchronously.
-    const tryFocus = () => {
-      if (textareaRef.current) {
-        textareaRef.current.focus({ preventScroll: true })
-        textareaRef.current.selectionStart = textareaRef.current.value.length
-        return true
-      }
-      return false
-    }
-    if (!tryFocus()) {
-      // Retry on next frame (textarea may render one frame later)
-      const raf = requestAnimationFrame(() => tryFocus())
-      return () => cancelAnimationFrame(raf)
-    }
-  }, [editingTextId])
+    const field = textareaRef.current
+    field?.focus({ preventScroll: true })
+    if (field) field.setSelectionRange(field.value.length, field.value.length)
+    redrawPage(activePageRef.current)
+  }, [editingTextId, isMobile, redrawPage])
 
   // ── Close text selection toolbar on scroll ──────────
 
@@ -3036,32 +2937,35 @@ export default function PdfAnnotateTool() {
         pinchActiveRef.current = true
         pinchStartZoomRef.current = zoomRef.current
         pinchLocalZoomRef.current = zoomRef.current
-        pinchStartDistRef.current = dist
+        pinchStartDistRef.current = Math.max(1, dist)
         pinchMidClientRef.current = { x: midX, y: midY }
         pinchStartMidClientRef.current = { x: midX, y: midY }
         pinchStartScrollRef.current = { left: startScrollLeft, top: startScrollTop }
-        // L0: the gesture layer's untransformed top-left in client coords.
+        const layer = gestureTransformRef.current
+        const origin = layer?.getBoundingClientRect()
         pinchOriginRef.current = {
-          x: rect.left + padL - startScrollLeft,
-          y: rect.top + padT - startScrollTop,
+          x: origin?.left ?? rect.left + padL - startScrollLeft,
+          y: origin?.top ?? rect.top + padT - startScrollTop,
         }
-        // Cache the scroll-range inputs once, so every live frame and the commit
-        // clamp to the SAME bounds (no snap when crossing a fit threshold). The
-        // unscaled content size = the layout box ÷ current zoom; clientW/H is the
-        // scrollbar-excluded viewport; padL/padT are the (symmetric) touch pads.
-        const layoutEl = zoomLayoutRef.current
+        const layout = zoomLayoutRef.current?.getBoundingClientRect()
         const sz = pinchStartZoomRef.current
         pinchBoundsRef.current = {
-          clientW: el.clientWidth,
-          clientH: el.clientHeight,
-          naturalW: layoutEl && sz ? layoutEl.offsetWidth / sz : 0,
-          naturalH: layoutEl && sz ? layoutEl.offsetHeight / sz : 0,
-          padX: padL,
-          padY: padT,
+          clientW: el.clientWidth, clientH: el.clientHeight,
+          naturalW: (layout?.width ?? 0) / sz,
+          naturalH: (layout?.height ?? 0) / sz,
+          padX: padL, padY: padT,
         }
-
-        const gestureEl = gestureTransformRef.current
-        if (gestureEl) gestureEl.style.transformOrigin = '0 0'
+        pendingTextTap.current = null
+        panRef.current = null
+        textDragRef.current = null
+        generalDragRef.current = null
+        rotationDragRef.current = null
+        rubberBandRef.current = null
+        setIsDraggingAnn(false)
+        const ctx = activeCtxCacheRef.current.get(activePageRef.current)
+        if (ctx) ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
+        cancelAnimationFrame(rafIdRef.current)
+        rafRunningRef.current = false
 
         if (isDrawingRef.current) {
           isDrawingRef.current = false
@@ -3102,12 +3006,7 @@ export default function PdfAnnotateTool() {
           // the page tracks the fingers smoothly (Google Maps feel). Clamped to
           // the real scroll range at this zoom, so the preview can't show a
           // position the commit would have to snap back from.
-          const b = pinchBoundsRef.current
-          const limX = maxScroll(b.naturalW, pending.zoom, b.padX * 2, b.clientW)
-          const limY = maxScroll(b.naturalH, pending.zoom, b.padY * 2, b.clientH)
-          const frame = pinchFrame(
-            pinchStartSnapshot(), pending.midX, pending.midY, pending.zoom, limX, limY,
-          )
+          const frame = getPinchFrame(pending.midX, pending.midY, pending.zoom)
           // translate3d (not translate) forces a GPU/compositor layer so iOS
           // Safari repaints the transform DURING the gesture. iOS throttles
           // main-thread paint mid-touch, but compositor-thread transforms keep
@@ -3148,12 +3047,13 @@ export default function PdfAnnotateTool() {
         }
         setZoom(finalZoom)
       } else {
-        const gestureEl = gestureTransformRef.current
-        if (gestureEl) {
-          gestureEl.style.transform = ''
-          gestureEl.style.transformOrigin = '0 0'
-        }
+        // A two-finger pan or a gesture against the zoom limit still moves.
+        const mid = pinchMidClientRef.current
+        commitPinch(mid.x, mid.y, finalZoom)
       }
+      panRef.current = null
+      setCanvasCursor(null)
+      requestAnimationFrame(() => pumpTileRenderQueue())
     }
 
     el.addEventListener('touchstart', onTouchStart, { passive: false })
@@ -3169,6 +3069,12 @@ export default function PdfAnnotateTool() {
       el.removeEventListener('touchend', onTouchEnd)
       el.removeEventListener('touchcancel', onTouchEnd)
       document.removeEventListener('gesturestart', onDocGesture)
+      if (pinchRafIdRef.current !== null) cancelAnimationFrame(pinchRafIdRef.current)
+      pinchRafIdRef.current = null
+      pinchPendingRef.current = null
+      pinchActiveRef.current = false
+      activeTouchIdsRef.current.clear()
+      touchPositionsRef.current.clear()
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pdfFile, isTouchDevice])
@@ -3302,6 +3208,46 @@ export default function PdfAnnotateTool() {
 
   // ── Pointer handlers ─────────────────────────────────
 
+  // Work in tile-local pixels when the high-resolution PDF has no base canvas.
+  // The annotation canvas may use a lower scale to stay within GPU limits.
+  const snapMeasurement = useStableCallback((page: number, pt: Point): Point | null => {
+    if (!edgeSnappingEnabled) return null
+    const grid = pageTileGridsRef.current.get(page)
+    if (grid) {
+      const x = pt.x * grid.scale, y = pt.y * grid.scale
+      const tile = grid.tiles.find(t => t.rendered && x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h)
+      if (!tile) return null
+      const offsetX = tile.x / grid.scale, offsetY = tile.y / grid.scale
+      const result = snapToEdge(tile.canvas, { x: pt.x - offsetX, y: pt.y - offsetY }, grid.scale, precisionSnapMode)
+      return result.snapped ? { x: result.point.x + offsetX, y: result.point.y + offsetY } : null
+    }
+    const canvas = pageRefsMap.current.get(page)?.pdfCanvas
+    if (!canvas?.width) return null
+    const result = snapToEdge(canvas, pt, pageRenderScaleRef.current.get(page) ?? RENDER_SCALE, precisionSnapMode)
+    return result.snapped ? result.point : null
+  })
+
+  const createTextBox = useStableCallback((page: number, start: Point, end: Point) => {
+    const dims = pageDimsMap.current.get(page)
+    if (!dims || (activeTool !== 'text' && activeTool !== 'callout')) return
+    activePageRef.current = page
+    setSelectedArrowIdx(null)
+    const box = placeTextBox(start, end, dims)
+    const ann: Annotation = {
+      id: genId(), type: activeTool, createdAt: Date.now(), ...box, text: '',
+      color, fontSize, fontFamily, strokeWidth: 1, opacity: opacity / 100,
+      bold, italic, underline, strikethrough, textAlign, superscript, subscript, listType, lineHeight: lineSpacing,
+      ...(activeTool === 'callout' ? { arrows: [], borderColor: calloutBorder, backgroundColor: calloutFill }
+        : { backgroundColor: textBgColor || undefined }),
+      ...(activeLayerId !== 'default' ? { layerId: activeLayerId } : {}),
+    }
+    setAnnotations(prev => ({ ...prev, [page]: [...(prev[page] || []), ann] }))
+    editOrigin.current = ann
+    editingTextIdRef.current = ann.id
+    setSelectedAnnId(ann.id)
+    setEditingTextId(ann.id)
+  })
+
   const handlePointerDown = useCallback((e: React.PointerEvent, pageNum: number) => {
     if (e.button !== 0) return
 
@@ -3314,8 +3260,12 @@ export default function PdfAnnotateTool() {
       // scroll container — see the useEffect above. Pointer events
       // here just track touches and cancel drawing for 2+ fingers.
 
-      // pencilOnlyMode: ALL touch = pan/zoom, never draw
+      // Stylus-only drawing still allows a deliberate tap to type. Any
+      // movement or second contact cancels the tap and leaves panning intact.
       if (pencilOnlyMode) {
+        pendingTextTap.current = TEXT_TYPES.has(activeTool) && activeTouchIdsRef.current.size === 1
+          ? { pointer: e.pointerId, page: pageNum, x: e.clientX, y: e.clientY } : null
+        e.currentTarget.setPointerCapture(e.pointerId)
         const el = scrollRef.current
         if (el) {
           panRef.current = { startX: e.clientX, startY: e.clientY, scrollLeft: el.scrollLeft, scrollTop: el.scrollTop }
@@ -3356,6 +3306,15 @@ export default function PdfAnnotateTool() {
       }
       return
     }
+    if (editingTextIdRef.current) {
+      const current = getAnnotation(editingTextIdRef.current, pageNum)
+      if (current && hitTest(getPointForPage(pageNum, e), current, 3 / zoom)) {
+        refocusText()
+        return
+      }
+      commitTextEditing()
+      return
+    }
     activePageRef.current = pageNum
     e.currentTarget.setPointerCapture(e.pointerId)
     const pt = getPointForPage(pageNum, e)
@@ -3368,16 +3327,7 @@ export default function PdfAnnotateTool() {
 
     // ── Measure tool: mode-aware click placement ──
     if (activeTool === 'measure') {
-      // Apply edge snapping if enabled
-      let snappedPt = pt
-      if (edgeSnappingEnabled) {
-        const pdfCanvas = pageRefsMap.current.get(pageNum)?.pdfCanvas
-        if (pdfCanvas) {
-          const rs = pageRenderScaleRef.current.get(pageNum) ?? RENDER_SCALE
-          const snapResult = snapToEdge(pdfCanvas, pt, rs, precisionSnapMode)
-          if (snapResult.snapped) snappedPt = snapResult.point
-        }
-      }
+      const snappedPt = snapMeasurement(pageNum, pt) ?? pt
 
       // ── Distance mode (existing behavior with edge snapping) ──
       if (measureMode === 'distance') {
@@ -3513,7 +3463,6 @@ export default function PdfAnnotateTool() {
             const rotHandleY = rotBounds.y - rotLineLenDoc
             const rotDist = Math.hypot(pt.x - topCenterX, pt.y - rotHandleY)
             if (rotDist < 10 / rs + 4) {  // generous hit area
-              pushHistory(structuredClone(annotations))
               isDrawingRef.current = true
               rotationDragRef.current = {
                 annId: selAnn.id,
@@ -3532,6 +3481,11 @@ export default function PdfAnnotateTool() {
       if (selectedAnnId) {
         const ann = getAnnotation(selectedAnnId)
         if (ann && (ann.type === 'text' || ann.type === 'callout') && ann.width && ann.height) {
+          if (isDoubleClick && hitTest(pt, ann, 4 / zoom)) {
+            setActiveTool(ann.type)
+            enterEditMode(ann.id)
+            return
+          }
           const handleThreshold = HANDLE_SIZE / zoom + 4
           const handle = hitTestHandle(pt, ann, handleThreshold)
           if (handle) {
@@ -3591,7 +3545,7 @@ export default function PdfAnnotateTool() {
           setItalic(hitAnn.italic || false)
           setUnderline(hitAnn.underline || false)
           setStrikethrough(hitAnn.strikethrough || false)
-          setTextBgColor(hitAnn.backgroundColor || null)
+          if (hitAnn.type === 'text') setTextBgColor(hitAnn.backgroundColor || null)
           setLineSpacing(hitAnn.lineHeight || 1.3)
           setTextAlign(hitAnn.textAlign || 'left')
           setSuperscript(hitAnn.superscript || false)
@@ -3696,152 +3650,22 @@ export default function PdfAnnotateTool() {
       return
     }
 
-    // ── Callout tool ──
-    if (activeTool === 'callout') {
-      // If currently editing, check if click is inside the active callout — let textarea handle it
-      if (editingTextId) {
-        const editAnn = getAnnotation(editingTextId)
-        if (editAnn && hitTestCalloutBox(pt, editAnn)) {
-          return
-        }
-        commitTextEditing()
-      }
-
-      // Check resize handles on selected callout
-      if (selectedAnnId) {
-        const ann = getAnnotation(selectedAnnId)
-        if (ann && ann.type === 'callout' && ann.width && ann.height) {
-          const handleThreshold = HANDLE_SIZE / zoom + 4
-          const handle = hitTestHandle(pt, ann, handleThreshold)
-          if (handle) {
-            isDrawingRef.current = true
-            textDragRef.current = {
-              annId: ann.id, mode: handle, startPt: pt,
-              origPoints: [...ann.points], origWidth: ann.width, origHeight: ann.height,
-            }
-            return
-          }
-
-          // Click inside box → double-click edits, single-click moves
-          if (hitTestCalloutBox(pt, ann)) {
-            if (isDoubleClick) {
-              enterEditMode(ann.id)
-            } else {
-              isDrawingRef.current = true
-              textDragRef.current = {
-                annId: ann.id, mode: 'move', startPt: pt,
-                origPoints: [...ann.points], origWidth: ann.width, origHeight: ann.height,
-                origArrows: ann.arrows ? [...ann.arrows] : undefined,
-              }
-            }
-            return
-          }
-
-          // Check if clicking near an existing arrow tip → select or drag it
-          if (ann.arrows && ann.arrows.length > 0) {
-            const arrowThreshold = 10 / zoom
-            for (let ai = 0; ai < ann.arrows.length; ai++) {
-              if (Math.hypot(pt.x - ann.arrows[ai].x, pt.y - ann.arrows[ai].y) < arrowThreshold) {
-                setSelectedArrowIdx(ai)
-                isDrawingRef.current = true
-                calloutArrowDragRef.current = { tipPt: pt, arrowIdx: ai }
-                redrawPage(pageNum)
-                return
-              }
-            }
-          }
-
-          // Click outside box → start new arrow drag
-          setSelectedArrowIdx(null)
-          isDrawingRef.current = true
-          calloutArrowDragRef.current = { tipPt: pt }
-          redrawPage(pageNum)
-          return
-        }
-      }
-
-      // Check if clicking on an existing callout → single-click edits (callout tool is active)
-      const hitCallout = findCalloutAt(pt)
-      if (hitCallout) {
-        setSelectedAnnId(hitCallout.id)
-        enterEditMode(hitCallout.id)
-        return
-      }
-
-      // Empty space → start creating new callout box
-      setSelectedAnnId(null)
+    // Text and callouts share the same click, move and resize gestures.
+    if (activeTool === 'text' || activeTool === 'callout') {
+      const selected = selectedAnnId ? getAnnotation(selectedAnnId) : undefined
+      const handle = selected?.type === activeTool ? hitTestHandle(pt, selected, HANDLE_SIZE / zoom + 4) : null
+      const hit = handle ? selected : activeTool === 'text' ? findTextAnnotationAt(pt) : findCalloutAt(pt)
+      setSelectedArrowIdx(null)
       isDrawingRef.current = true
-      currentPtsRef.current = [pt]
-      return
-    }
-
-    // ── Text tool: PowerPoint-style ──
-    if (activeTool === 'text') {
-      // If currently editing, check if click is inside the active textbox — let textarea handle it
-      if (editingTextId) {
-        const editAnn = getAnnotation(editingTextId)
-        if (editAnn && hitTest(pt, editAnn, 4 / zoom)) {
-          // Click inside current editing textbox — do nothing, textarea handles cursor
-          return
-        }
-        // Clicked outside — commit and continue
-        commitTextEditing()
-      }
-
-      // Check if clicking a resize handle or body on selected annotation
-      if (selectedAnnId) {
-        const ann = getAnnotation(selectedAnnId)
-        if (ann && ann.type === 'text' && ann.width && ann.height) {
-          const handleThreshold = HANDLE_SIZE / zoom + 4
-          const handle = hitTestHandle(pt, ann, handleThreshold)
-          if (handle) {
-            isDrawingRef.current = true
-            textDragRef.current = {
-              annId: ann.id,
-              mode: handle,
-              startPt: pt,
-              origPoints: [...ann.points],
-              origWidth: ann.width,
-              origHeight: ann.height,
-            }
-            return
-          }
-          // Click inside text body: start potential move (click-vs-drag resolved in pointerUp)
-          if (hitTest(pt, ann, 4 / zoom)) {
-            isDrawingRef.current = true
-            textDragRef.current = {
-              annId: ann.id,
-              mode: 'move',
-              startPt: pt,
-              origPoints: [...ann.points],
-              origWidth: ann.width,
-              origHeight: ann.height,
-            }
-            return
-          }
-        }
-      }
-
-      // Check if clicking on any text annotation (not currently selected)
-      const hitAnn = findTextAnnotationAt(pt)
-      if (hitAnn && hitAnn.width && hitAnn.height) {
-        setSelectedAnnId(hitAnn.id)
-        // Start potential move drag (click-vs-drag resolved in pointerUp)
-        isDrawingRef.current = true
+      if (hit?.width && hit.height) {
+        setSelectedAnnId(hit.id)
         textDragRef.current = {
-          annId: hitAnn.id,
-          mode: 'move',
-          startPt: pt,
-          origPoints: [...hitAnn.points],
-          origWidth: hitAnn.width,
-          origHeight: hitAnn.height,
+          annId: hit.id, mode: handle ?? 'move', startPt: pt, origPoints: hit.points,
+          origWidth: hit.width, origHeight: hit.height,
         }
         return
       }
-
-      // Click on empty space — deselect or start creating textbox
       setSelectedAnnId(null)
-      isDrawingRef.current = true
       currentPtsRef.current = [pt]
       return
     }
@@ -4109,6 +3933,8 @@ export default function PdfAnnotateTool() {
 
       // pencilOnlyMode: single-finger pan
       if (pencilOnlyMode && activeTouchIdsRef.current.size === 1 && panRef.current) {
+        const tap = pendingTextTap.current
+        if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 6) pendingTextTap.current = null
         const el = scrollRef.current
         if (el) {
           el.scrollLeft = panRef.current.scrollLeft - (e.clientX - panRef.current.startX)
@@ -4140,9 +3966,9 @@ export default function PdfAnnotateTool() {
 
       // Eraser hover feedback: hit-test annotations under cursor when not actively erasing
       if (!isDrawingRef.current) {
-        const hoverPt = getPointForPage(ap, e)
+        const hoverPt = getPointForPage(pageNum, e)
         const docRadius = eraserRadius / zoom
-        const pageAnns = annotations[ap] || []
+        const pageAnns = annotations[pageNum] || []
         const newHoverIds = new Set<string>()
         for (const ann of pageAnns) {
           if ((ann.type === 'pencil' || ann.type === 'highlighter') && !ann.rects) {
@@ -4156,46 +3982,20 @@ export default function PdfAnnotateTool() {
         const prev = eraserHoverIdsRef.current
         if (newHoverIds.size !== prev.size || [...newHoverIds].some(id => !prev.has(id))) {
           eraserHoverIdsRef.current = newHoverIds
-          redrawPage(ap)
+          redrawPage(pageNum)
         }
       }
     }
 
-    // Measure tool: track cursor for preview line (apply edge snapping to preview)
     if (activeTool === 'measure') {
-      if (measureMode === 'distance' && measureStartRef.current) {
-        let previewPt = getPointForPage(ap, e)
-        measureSnapActiveRef.current = null
-        if (edgeSnappingEnabled) {
-          const pdfCanvas = pageRefsMap.current.get(ap)?.pdfCanvas
-          if (pdfCanvas) {
-            const rs = pageRenderScaleRef.current.get(ap) ?? RENDER_SCALE
-            const snapResult = snapToEdge(pdfCanvas, previewPt, rs, precisionSnapMode)
-            if (snapResult.snapped) {
-              previewPt = snapResult.point
-              measureSnapActiveRef.current = previewPt
-            }
-          }
-        }
-        measurePreviewRef.current = previewPt
-        scheduleRender()
-        return
-      }
-      if ((measureMode === 'polylength' || measureMode === 'area' || measureMode === 'angle') && polyPointsRef.current.length > 0) {
-        let previewPt = getPointForPage(ap, e)
-        measureSnapActiveRef.current = null
-        if (edgeSnappingEnabled) {
-          const pdfCanvas = pageRefsMap.current.get(ap)?.pdfCanvas
-          if (pdfCanvas) {
-            const rs = pageRenderScaleRef.current.get(ap) ?? RENDER_SCALE
-            const snapResult = snapToEdge(pdfCanvas, previewPt, rs, precisionSnapMode)
-            if (snapResult.snapped) {
-              previewPt = snapResult.point
-              measureSnapActiveRef.current = previewPt
-            }
-          }
-        }
-        polyPreviewRef.current = previewPt
+      const distance = measureMode === 'distance' && measureStartRef.current
+      const polygon = ['polylength', 'area', 'angle'].includes(measureMode) && polyPointsRef.current.length
+      if (distance || polygon) {
+        const point = getPointForPage(ap, e)
+        measureSnapActiveRef.current = snapMeasurement(ap, point)
+        const preview = measureSnapActiveRef.current ?? point
+        if (distance) measurePreviewRef.current = preview
+        else polyPreviewRef.current = preview
         scheduleRender()
         return
       }
@@ -4331,7 +4131,6 @@ export default function PdfAnnotateTool() {
         ),
       }))
       setCanvasCursor('grabbing')
-      redrawPage(ap)
       return
     }
 
@@ -4405,7 +4204,6 @@ export default function PdfAnnotateTool() {
       } else {
         snapGuidesRef.current = []
       }
-      redrawPage(ap)
       // Drag-to-delete: track whether pointer is over trash zone
       if (!isDraggingAnn) setIsDraggingAnn(true)
       const tz = trashZoneRef.current
@@ -4418,77 +4216,24 @@ export default function PdfAnnotateTool() {
       return
     }
 
-    // Select tool: text/callout move/resize via textDragRef
-    if (activeTool === 'select' && textDragRef.current) {
+    if (textDragRef.current) {
       const drag = textDragRef.current
-      const dx = pt.x - drag.startPt.x
-      const dy = pt.y - drag.startPt.y
+      const dims = pageDimsMap.current.get(ap)
+      const ann = annotations[ap]?.find(a => a.id === drag.annId)
+      if (!ann || !dims) return
+      const moved = dragTextBox(ann, drag, pt, dims)
+      setAnnotations(prev => ({ ...prev, [ap]: prev[ap].map(a => a.id === ann.id ? moved : a) }))
+      snapGuidesRef.current = e.altKey ? [] : computeSnapGuides(
+        boundsFromRect(moved.points[0].x, moved.points[0].y, moved.width!, moved.height!),
+        annotations[ap].filter(a => a.id !== ann.id), dims.width, dims.height,
+      )
       if (drag.mode === 'move') {
         setCanvasCursor('grabbing')
-        // Drag-to-delete tracking for text/callout moves
-        if (!isDraggingAnn) setIsDraggingAnn(true)
-        const tz = trashZoneRef.current
-        if (tz) {
-          const tzRect = tz.getBoundingClientRect()
-          const over = e.clientX >= tzRect.left && e.clientX <= tzRect.right &&
-                       e.clientY >= tzRect.top && e.clientY <= tzRect.bottom
-          if (over !== isOverTrash) setIsOverTrash(over)
+        if (activeTool === 'select') {
+          setIsDraggingAnn(true)
+          const box = trashZoneRef.current?.getBoundingClientRect()
+          if (box) setIsOverTrash(e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom)
         }
-        const movedArrows = drag.origArrows?.map(p => ({ x: p.x + dx, y: p.y + dy }))
-        setAnnotations(prev => ({
-          ...prev,
-          [ap]: (prev[ap] || []).map(a =>
-            a.id === drag.annId ? { ...a, points: [{ x: drag.origPoints[0].x + dx, y: drag.origPoints[0].y + dy }], ...(movedArrows ? { arrows: movedArrows } : {}) } : a
-          ),
-        }))
-        // Snap guides for text/callout move (select tool)
-        if (!e.altKey) {
-          const dims = pageDimsMap.current.get(ap)
-          if (dims) {
-            const others = (annotations[ap] || []).filter(a => a.id !== drag.annId)
-            snapGuidesRef.current = computeSnapGuides(
-              boundsFromRect(drag.origPoints[0].x + dx, drag.origPoints[0].y + dy, drag.origWidth, drag.origHeight),
-              others, dims.width, dims.height,
-            )
-          }
-        } else { snapGuidesRef.current = [] }
-        redrawPage(ap)
-      } else {
-        const { origPoints, origWidth, origHeight } = drag
-        let newX = origPoints[0].x, newY = origPoints[0].y
-        let newW = origWidth, newH = origHeight
-        switch (drag.mode) {
-          case 'se': newW = Math.max(40, origWidth + dx); newH = Math.max(20, origHeight + dy); break
-          case 'sw': newX = origPoints[0].x + dx; newW = Math.max(40, origWidth - dx); newH = Math.max(20, origHeight + dy); break
-          case 'ne': newW = Math.max(40, origWidth + dx); newY = origPoints[0].y + dy; newH = Math.max(20, origHeight - dy); break
-          case 'nw': newX = origPoints[0].x + dx; newY = origPoints[0].y + dy; newW = Math.max(40, origWidth - dx); newH = Math.max(20, origHeight - dy); break
-          case 'n': newY = origPoints[0].y + dy; newH = Math.max(20, origHeight - dy); break
-          case 's': newH = Math.max(20, origHeight + dy); break
-          case 'e': newW = Math.max(40, origWidth + dx); break
-          case 'w': newX = origPoints[0].x + dx; newW = Math.max(40, origWidth - dx); break
-        }
-        // Auto-height for text/callout: recompute height based on content reflow
-        const annForHeight = (annotations[ap] || []).find(a => a.id === drag.annId)
-        if (annForHeight && (annForHeight.type === 'text' || annForHeight.type === 'callout') && annForHeight.text) {
-          newH = computeTextBoxHeight({ ...annForHeight, width: newW }, DEFAULT_TEXTBOX_H)
-        }
-        setAnnotations(prev => ({
-          ...prev,
-          [ap]: (prev[ap] || []).map(a =>
-            a.id === drag.annId ? { ...a, points: [{ x: newX, y: newY }], width: newW, height: newH } : a
-          ),
-        }))
-        // Snap guides for text/callout resize (select tool)
-        if (!e.altKey) {
-          const dims = pageDimsMap.current.get(ap)
-          if (dims) {
-            const others = (annotations[ap] || []).filter(a => a.id !== drag.annId)
-            snapGuidesRef.current = computeSnapGuides(
-              boundsFromRect(newX, newY, newW, newH), others, dims.width, dims.height,
-            )
-          }
-        } else { snapGuidesRef.current = [] }
-        redrawPage(ap)
       }
       return
     }
@@ -4520,149 +4265,7 @@ export default function PdfAnnotateTool() {
       return
     }
 
-    // Callout tool: arrow drag or move/resize
-    if (activeTool === 'callout') {
-      if (calloutArrowDragRef.current) {
-        calloutArrowDragRef.current.tipPt = pt
-        scheduleRender()
-        return
-      }
-      if (textDragRef.current) {
-        const drag = textDragRef.current
-        const dx = pt.x - drag.startPt.x
-        const dy = pt.y - drag.startPt.y
-        if (drag.mode === 'move') {
-          setCanvasCursor('grabbing')
-          const movedArrows = drag.origArrows?.map(p => ({ x: p.x + dx, y: p.y + dy }))
-          setAnnotations(prev => ({
-            ...prev,
-            [ap]: (prev[ap] || []).map(a =>
-              a.id === drag.annId ? { ...a, points: [{ x: drag.origPoints[0].x + dx, y: drag.origPoints[0].y + dy }], ...(movedArrows ? { arrows: movedArrows } : {}) } : a
-            ),
-          }))
-          // Snap guides for callout move
-          if (!e.altKey) {
-            const dims = pageDimsMap.current.get(ap)
-            if (dims) {
-              const others = (annotations[ap] || []).filter(a => a.id !== drag.annId)
-              snapGuidesRef.current = computeSnapGuides(
-                boundsFromRect(drag.origPoints[0].x + dx, drag.origPoints[0].y + dy, drag.origWidth, drag.origHeight),
-                others, dims.width, dims.height,
-              )
-            }
-          } else { snapGuidesRef.current = [] }
-          redrawPage(ap)
-        } else {
-          const { origPoints, origWidth, origHeight } = drag
-          let newX = origPoints[0].x, newY = origPoints[0].y
-          let newW = origWidth, newH = origHeight
-          switch (drag.mode) {
-            case 'se': newW = Math.max(40, origWidth + dx); newH = Math.max(20, origHeight + dy); break
-            case 'sw': newX = origPoints[0].x + dx; newW = Math.max(40, origWidth - dx); newH = Math.max(20, origHeight + dy); break
-            case 'ne': newW = Math.max(40, origWidth + dx); newY = origPoints[0].y + dy; newH = Math.max(20, origHeight - dy); break
-            case 'nw': newX = origPoints[0].x + dx; newY = origPoints[0].y + dy; newW = Math.max(40, origWidth - dx); newH = Math.max(20, origHeight - dy); break
-            case 'n': newY = origPoints[0].y + dy; newH = Math.max(20, origHeight - dy); break
-            case 's': newH = Math.max(20, origHeight + dy); break
-            case 'e': newW = Math.max(40, origWidth + dx); break
-            case 'w': newX = origPoints[0].x + dx; newW = Math.max(40, origWidth - dx); break
-          }
-          setAnnotations(prev => ({
-            ...prev,
-            [ap]: (prev[ap] || []).map(a =>
-              a.id === drag.annId ? { ...a, points: [{ x: newX, y: newY }], width: newW, height: newH } : a
-            ),
-          }))
-          // Snap guides for callout resize
-          if (!e.altKey) {
-            const dims = pageDimsMap.current.get(ap)
-            if (dims) {
-              const others = (annotations[ap] || []).filter(a => a.id !== drag.annId)
-              snapGuidesRef.current = computeSnapGuides(
-                boundsFromRect(newX, newY, newW, newH), others, dims.width, dims.height,
-              )
-            }
-          } else { snapGuidesRef.current = [] }
-          redrawPage(ap)
-        }
-        return
-      }
-      // Creating callout box
-      currentPtsRef.current = [currentPtsRef.current[0], pt]
-      scheduleRender()
-      return
-    }
-
-    // Text tool: move/resize drag
-    if (activeTool === 'text' && textDragRef.current) {
-      const drag = textDragRef.current
-      const dx = pt.x - drag.startPt.x
-      const dy = pt.y - drag.startPt.y
-
-      if (drag.mode === 'move') {
-        const newX = drag.origPoints[0].x + dx
-        const newY = drag.origPoints[0].y + dy
-        setAnnotations(prev => ({
-          ...prev,
-          [ap]: (prev[ap] || []).map(a =>
-            a.id === drag.annId ? { ...a, points: [{ x: newX, y: newY }] } : a
-          ),
-        }))
-        // Snap guides for text move
-        if (!e.altKey) {
-          const dims = pageDimsMap.current.get(ap)
-          if (dims) {
-            const others = (annotations[ap] || []).filter(a => a.id !== drag.annId)
-            snapGuidesRef.current = computeSnapGuides(
-              boundsFromRect(newX, newY, drag.origWidth, drag.origHeight),
-              others, dims.width, dims.height,
-            )
-          }
-        } else { snapGuidesRef.current = [] }
-        redrawPage(ap)
-      } else {
-        const { origPoints, origWidth, origHeight } = drag
-        let newX = origPoints[0].x, newY = origPoints[0].y
-        let newW = origWidth, newH = origHeight
-
-        switch (drag.mode) {
-          case 'se': newW = Math.max(40, origWidth + dx); newH = Math.max(20, origHeight + dy); break
-          case 'sw': newX = origPoints[0].x + dx; newW = Math.max(40, origWidth - dx); newH = Math.max(20, origHeight + dy); break
-          case 'ne': newW = Math.max(40, origWidth + dx); newY = origPoints[0].y + dy; newH = Math.max(20, origHeight - dy); break
-          case 'nw': newX = origPoints[0].x + dx; newY = origPoints[0].y + dy; newW = Math.max(40, origWidth - dx); newH = Math.max(20, origHeight - dy); break
-          case 'n': newY = origPoints[0].y + dy; newH = Math.max(20, origHeight - dy); break
-          case 's': newH = Math.max(20, origHeight + dy); break
-          case 'e': newW = Math.max(40, origWidth + dx); break
-          case 'w': newX = origPoints[0].x + dx; newW = Math.max(40, origWidth - dx); break
-        }
-        // Auto-height for text annotations
-        const annForHeight = (annotations[ap] || []).find(a => a.id === drag.annId)
-        if (annForHeight && annForHeight.type === 'text' && annForHeight.text) {
-          newH = computeTextBoxHeight({ ...annForHeight, width: newW }, DEFAULT_TEXTBOX_H)
-        }
-
-        setAnnotations(prev => ({
-          ...prev,
-          [ap]: (prev[ap] || []).map(a =>
-            a.id === drag.annId ? { ...a, points: [{ x: newX, y: newY }], width: newW, height: newH } : a
-          ),
-        }))
-        // Snap guides for text resize
-        if (!e.altKey) {
-          const dims = pageDimsMap.current.get(ap)
-          if (dims) {
-            const others = (annotations[ap] || []).filter(a => a.id !== drag.annId)
-            snapGuidesRef.current = computeSnapGuides(
-              boundsFromRect(newX, newY, newW, newH), others, dims.width, dims.height,
-            )
-          }
-        } else { snapGuidesRef.current = [] }
-        redrawPage(ap)
-      }
-      return
-    }
-
-    // Text tool: creating textbox
-    if (activeTool === 'text') {
+    if (TEXT_TYPES.has(activeTool)) {
       currentPtsRef.current = [currentPtsRef.current[0], pt]
       scheduleRender()
       return
@@ -4677,6 +4280,8 @@ export default function PdfAnnotateTool() {
       // where the fit-to-window zoom is well below 1).
       const docRadius = eraserRadius / zoom
       const mods = eraserModsRef.current
+      const removedBefore = mods.removed.size
+      let fragmentChanged = false
       const pageAnns = annotations[ap] || []
       for (const ann of pageAnns) {
         if (mods.removed.has(ann.id)) continue
@@ -4722,6 +4327,7 @@ export default function PdfAnnotateTool() {
         for (const frag of mods.added) {
           const effectiveR = docRadius + frag.strokeWidth / 2
           if (pathHitsCircle(frag.points, pt, effectiveR)) {
+            fragmentChanged = true
             newAdded.push(...splitPathByEraser(frag, pt, effectiveR))
           } else {
             newAdded.push(frag)
@@ -4729,7 +4335,7 @@ export default function PdfAnnotateTool() {
         }
         mods.added = newAdded
       }
-      redrawPage(ap)
+      if (fragmentChanged || mods.removed.size !== removedBefore) scheduleRender()
       return
     }
 
@@ -4740,11 +4346,15 @@ export default function PdfAnnotateTool() {
       } else {
         // Get coalesced events for smoother curves (Apple Pencil, stylus)
         const nativeEvent = e.nativeEvent as PointerEvent
-        const coalescedEvents = nativeEvent.getCoalescedEvents?.() ?? [nativeEvent]
-        for (const ce of coalescedEvents) {
-          const cePt = getPointForPage(ap, ce)
-          currentPtsRef.current.push(cePt)
-          currentPressureRef.current.push(ce.pressure)
+        const samples = nativeEvent.getCoalescedEvents?.()
+        if (samples?.length) {
+          for (const sample of samples) {
+            currentPtsRef.current.push(getPointForPage(ap, sample))
+            currentPressureRef.current.push(sample.pressure)
+          }
+        } else {
+          currentPtsRef.current.push(pt)
+          currentPressureRef.current.push(e.pressure)
         }
       }
       scheduleRender()
@@ -4795,7 +4405,20 @@ export default function PdfAnnotateTool() {
       // Reset single-finger pan for pencilOnlyMode
       if (pencilOnlyMode && activeTouchIdsRef.current.size === 0) {
         panRef.current = null
-        setCanvasCursor('default')
+        setCanvasCursor(null)
+        const tap = pendingTextTap.current
+        pendingTextTap.current = null
+        if (tap?.pointer === e.pointerId && e.type === 'pointerup' && !pinchActiveRef.current
+          && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= 6) {
+          if (editingTextIdRef.current) commitTextEditing()
+          else {
+            const pt = getPointForPage(tap.page, e)
+            const hit = activeTool === 'text' ? findTextAnnotationAt(pt, tap.page) : findCalloutAt(pt, tap.page)
+            if (hit) enterEditMode(hit.id)
+            else createTextBox(tap.page, pt, pt)
+          }
+          return
+        }
       }
     }
     if (!isDrawingRef.current) return
@@ -4806,18 +4429,20 @@ export default function PdfAnnotateTool() {
     // Cancel any pending rAF and clear the active canvas
     cancelAnimationFrame(rafIdRef.current)
     rafRunningRef.current = false
-    const activeCtx = getActiveCtx(ap)
+    const activeCtx = activeCtxCacheRef.current.get(ap)
     const activeRefs = pageRefsMap.current.get(ap)
     if (activeCtx && activeRefs?.activeCanvas) {
       activeCtx.clearRect(0, 0, activeRefs.activeCanvas.width, activeRefs.activeCanvas.height)
     }
 
     // Clear alignment snap guides
-    clearSnapGuides()
-    redrawPage(ap)
+    if (snapGuidesRef.current.length) {
+      clearSnapGuides()
+      redrawPage(ap)
+    }
 
-    // Rotation drag: history was pushed at start, just clean up
     if (rotationDragRef.current) {
+      if (annotations !== historyRef.current[historyIdxRef.current]) pushHistory(annotations)
       rotationDragRef.current = null
       return
     }
@@ -4825,6 +4450,8 @@ export default function PdfAnnotateTool() {
     // General drag (select tool: moving shapes)
     if (generalDragRef.current) {
       const dragId = generalDragRef.current.annId
+      const moved = getAnnotation(dragId)?.points.some((p, i) =>
+        p.x !== generalDragRef.current?.origPoints[i]?.x || p.y !== generalDragRef.current?.origPoints[i]?.y)
       if (isOverTrash) {
         // Drag-to-delete: revert position to original, then remove
         const origPts = generalDragRef.current.origPoints
@@ -4837,8 +4464,8 @@ export default function PdfAnnotateTool() {
         removeAnnotation(dragId)
         setSelectedAnnId(null)
         addToast({ type: 'info', message: 'Annotation deleted' })
-      } else {
-        pushHistory(structuredClone(annotations))
+      } else if (moved) {
+        pushHistory(annotations)
       }
       generalDragRef.current = null
       setIsDraggingAnn(false)
@@ -4925,7 +4552,7 @@ export default function PdfAnnotateTool() {
             return
           }
         }
-        pushHistory(structuredClone(annotations))
+        pushHistory(annotations)
         textDragRef.current = null
         setIsDraggingAnn(false)
         setIsOverTrash(false)
@@ -4959,125 +4586,23 @@ export default function PdfAnnotateTool() {
       return
     }
 
-    // Smart font size: adapt to page dimensions when user hasn't manually changed font size
-    const effectiveFontSize = (() => {
-      if (fontSize !== DEFAULT_FONT_SIZE) return fontSize
-      const pageDims = pageDimsMap.current.get(ap)
-      if (!pageDims) return fontSize
-      return Math.round(Math.max(12, Math.min(48, pageDims.width / 50)))
-    })()
-
-    // Callout tool: finish arrow drag, move/resize, or create box
-    if (activeTool === 'callout') {
-      if (calloutArrowDragRef.current && selectedAnnId) {
-        const tip = calloutArrowDragRef.current.tipPt
-        const arrowIdx = calloutArrowDragRef.current.arrowIdx
-        const ann = getAnnotation(selectedAnnId)
-        if (ann && ann.type === 'callout') {
-          if (arrowIdx !== undefined && ann.arrows) {
-            const newArrows = ann.arrows.map((a, i) => i === arrowIdx ? tip : a)
-            updateAnnotation(selectedAnnId, { arrows: newArrows })
-          } else {
-            updateAnnotation(selectedAnnId, { arrows: [...(ann.arrows || []), tip] })
-          }
-        }
-        calloutArrowDragRef.current = null
-        redrawPage(ap)
-        return
-      }
-      if (textDragRef.current) {
-        const ann = getAnnotation(textDragRef.current.annId)
-        if (ann) pushHistory(structuredClone(annotations))
-        textDragRef.current = null
-        return
-      }
-      // Creating new callout box
-      const pts = currentPtsRef.current
-      if (pts.length >= 2) {
-        const x = Math.min(pts[0].x, pts[1].x)
-        const y = Math.min(pts[0].y, pts[1].y)
-        const w = Math.abs(pts[1].x - pts[0].x)
-        const h = Math.abs(pts[1].y - pts[0].y)
-        const boxW = w > 20 ? w : DEFAULT_TEXTBOX_W
-        const boxH = h > 20 ? h : DEFAULT_TEXTBOX_H
-        const boxX = w > 20 ? x : pts[0].x
-        const boxY = h > 20 ? y : pts[0].y
-        const newAnn: Annotation = {
-          id: genId(), type: 'callout',
-          createdAt: Date.now(),
-          points: [{ x: boxX, y: boxY }],
-          color, fontSize: effectiveFontSize, fontFamily, strokeWidth: 1,
-          opacity: 1,
-          text: '', width: boxW, height: boxH, arrows: [],
-          bold, italic, underline, strikethrough, textAlign,
-          superscript, subscript, listType,
-          backgroundColor: textBgColor || undefined, lineHeight: lineSpacing,
-        }
-        commitAnnotation(newAnn)
-        setSelectedAnnId(newAnn.id)
-        editingTextIdRef.current = newAnn.id
-        setEditingTextId(newAnn.id)
-        setEditingTextValue('')
-      }
-      currentPtsRef.current = []
-      redrawPage(ap)
-      return
-    }
-
-    // Text tool: finish move/resize or create textbox
-    if (activeTool === 'text') {
-      if (textDragRef.current) {
-        const drag = textDragRef.current
+    if (activeTool === 'text' || activeTool === 'callout') {
+      const drag = textDragRef.current
+      if (drag) {
         const ann = getAnnotation(drag.annId)
         textDragRef.current = null
-        // Click-vs-drag: if barely moved and it was a body move, treat as click → enter edit mode
-        if (drag.mode === 'move' && ann) {
-          const dx = ann.points[0].x - drag.origPoints[0].x
-          const dy = ann.points[0].y - drag.origPoints[0].y
-          if (Math.hypot(dx, dy) < 5) {
-            enterEditMode(drag.annId)
-            return
-          }
-        }
-        if (ann) {
-          pushHistory(structuredClone(annotations))
-        }
+        setCanvasCursor(null)
+        if (ann && drag.mode === 'move' && Math.hypot(ann.points[0].x - drag.origPoints[0].x,
+          ann.points[0].y - drag.origPoints[0].y) * zoomRef.current < 4) {
+          enterEditMode(drag.annId)
+        } else if (ann) pushHistory(annotations)
         return
       }
-
-      // Creating new textbox
-      const pts = currentPtsRef.current
-      if (pts.length >= 2) {
-        const x = Math.min(pts[0].x, pts[1].x)
-        const y = Math.min(pts[0].y, pts[1].y)
-        const w = Math.abs(pts[1].x - pts[0].x)
-        const h = Math.abs(pts[1].y - pts[0].y)
-        const boxW = w > 20 ? w : DEFAULT_TEXTBOX_W
-        const boxH = h > 20 ? h : DEFAULT_TEXTBOX_H
-        const boxX = w > 20 ? x : pts[0].x
-        const boxY = h > 20 ? y : pts[0].y
-
-        const newAnn: Annotation = {
-          id: genId(), type: 'text',
-          createdAt: Date.now(),
-          points: [{ x: boxX, y: boxY }],
-          color, fontSize: effectiveFontSize, fontFamily, strokeWidth: 1,
-          opacity: opacity / 100,
-          text: '',
-          width: boxW,
-          height: boxH,
-          bold, italic, underline, strikethrough, textAlign,
-          superscript, subscript, listType,
-          backgroundColor: textBgColor || undefined, lineHeight: lineSpacing,
-        }
-        commitAnnotation(newAnn)
-        setSelectedAnnId(newAnn.id)
-        editingTextIdRef.current = newAnn.id
-        setEditingTextId(newAnn.id)
-        setEditingTextValue('')
-      }
+      const [start, end = start] = currentPtsRef.current
       currentPtsRef.current = []
-      redrawPage(ap)
+      const dims = pageDimsMap.current.get(ap)
+      if (!start || !dims || e?.type === 'pointercancel') return
+      createTextBox(ap, start, end)
       return
     }
 
@@ -5203,7 +4728,7 @@ export default function PdfAnnotateTool() {
     const isHL = activeTool === 'highlighter'
     const isPencilOrHL = activeTool === 'pencil' || isHL
 
-    const finalPts = [...pts]
+    const finalPts = pts
     const ann: Annotation = {
       id: genId(),
       createdAt: Date.now(),
@@ -5217,7 +4742,7 @@ export default function PdfAnnotateTool() {
       ...(cornerRadius > 0 && activeTool === 'rectangle' ? { cornerRadius } : {}),
       ...(dashPattern !== 'solid' ? { dashPattern } : {}),
       ...(arrowStart && activeTool === 'arrow' ? { arrowStart: true } : {}),
-      ...(isPencilOrHL && currentPressureRef.current.length > 0 ? { pressure: [...currentPressureRef.current] } : {}),
+      ...(isPencilOrHL && currentPressureRef.current.length > 0 ? { pressure: currentPressureRef.current } : {}),
       ...(activeLayerId !== 'default' ? { layerId: activeLayerId } : {}),
     }
     currentPtsRef.current = []
@@ -5231,7 +4756,8 @@ export default function PdfAnnotateTool() {
   }, [activeTool, color, strokeWidth, opacity, fontSize, fillColor, cornerRadius, dashPattern, arrowStart, commitAnnotation,
       pushHistory, redrawPage, annotations, getAnnotation, updateAnnotation, selectedAnnId, addToast, getActiveCtx, pencilOnlyMode,
       fontFamily, bold, italic, underline, strikethrough, textAlign, superscript, subscript, listType, textBgColor, lineSpacing,
-      activeLayerId, layers, pageRotations])
+      activeLayerId, layers, pageRotations, enterEditMode, isOverTrash, createTextBox, getPointForPage,
+      commitTextEditing, findTextAnnotationAt, findCalloutAt])
 
   // ── Comment & Sticky Note Management ─────────────────
 
@@ -5316,10 +4842,35 @@ export default function PdfAnnotateTool() {
       addToast({ type: 'info', message: `Exporting ${annCount} annotation${annCount !== 1 ? 's' : ''} across ${pagesWithAnns} page${pagesWithAnns !== 1 ? 's' : ''}`, duration: 2000 })
     }
     await exportAnnotatedPdf({
-      pdfFile, annotations, pageRotations, measurements, calibration,
+      pdfFile, annotations, layers, pageRotations, measurements, polyMeasurements, countGroups, calibration,
       cropRegions, setIsExporting, setExportError, addToast,
     })
-  }, [pdfFile, annotations, pageRotations, editingTextId, commitTextEditing, measurements, calibration, cropRegions, addToast])
+  }, [pdfFile, annotations, layers, pageRotations, editingTextId, commitTextEditing, measurements, polyMeasurements, countGroups, calibration, cropRegions, addToast])
+
+  const handlePrint = async () => {
+    if (!pdfFile || isPrinting) return
+    setIsPrinting(true)
+    try {
+      await printAnnotatedPDF(pdfFile, pageRotations, async (page, canvas, scale) => {
+        // Unvisited pages may contain image stamps that have not decoded yet.
+        for (const ann of annotations[page] ?? []) {
+          if (ann.type !== 'imageStamp' || !ann.imageDataUrl) continue
+          let image = imageStampCacheRef.current.get(ann.id)
+          if (!image) {
+            image = new Image()
+            image.src = ann.imageDataUrl
+            imageStampCacheRef.current.set(ann.id, image)
+          }
+          await image.decode()
+        }
+        paintOverlay(page, { canvas, scale })
+      })
+    } catch (err) {
+      addToast({ type: 'error', message: err instanceof Error ? err.message : 'Print failed' })
+    } finally {
+      setIsPrinting(false)
+    }
+  }
 
   // ── Save / Load progress (JSON sidecar) ──────────────
 
@@ -5384,7 +4935,6 @@ export default function PdfAnnotateTool() {
         if (data.calibration) setCalibration(data.calibration)
         if (data.pageRotations) setPageRotations(data.pageRotations)
         if (data.layers) { setLayers(data.layers); setActiveLayerId(data.layers[0]?.id ?? 'default') }
-        requestAnimationFrame(() => redrawAll())
         addToast({ type: 'success', message: 'Progress loaded' })
       } catch {
         addToast({ type: 'error', message: 'Failed to parse progress file' })
@@ -5397,9 +4947,21 @@ export default function PdfAnnotateTool() {
 
   const handleReset = useCallback(() => {
     if (!confirm('Discard all annotations and start over?')) return
+    ++loadIdRef.current
+    ocrAbortRef.current?.abort()
+    for (const page of pageRefsMap.current.keys()) releasePageResources(page)
+    pageRefsMap.current.clear()
+    pageDimsMap.current.clear()
+    imageStampCacheRef.current.clear()
+    tileRenderQueueRef.current = []
     clearSession()
     if (pdfFileRef.current) removePDFFromCache(pdfFileRef.current.id)
     setPdfFile(null)
+    setFindOpen(false)
+    setFindQuery('')
+    setFindCommittedQuery('')
+    setFindMatches([])
+    textItemsCacheRef.current = {}
     setAnnotations({})
     historyRef.current = [{}]
     historyIdxRef.current = 0
@@ -5412,7 +4974,7 @@ export default function PdfAnnotateTool() {
     setPageRotations({})
     setSelectedAnnId(null)
     setEditingTextId(null)
-    setEditingTextValue('')
+    editingTextIdRef.current = null
     setMeasurements({})
     setCalibration({ pixelsPerUnit: null, unit: 'in' })
     setCalibrateModalOpen(false)
@@ -5442,6 +5004,86 @@ export default function PdfAnnotateTool() {
 
   // ── Render ───────────────────────────────────────────
 
+  const onPageDown = useStableCallback(handlePointerDown)
+  const onPageMove = useStableCallback(handlePointerMove)
+  const onPageUp = useStableCallback(handlePointerUp)
+  const onPageMenu = useStableCallback((e: React.MouseEvent, pageNum: number) => {
+    e.preventDefault()
+    const ann = findAnnotationAt(getPointForPage(pageNum, e), pageNum)
+    if (!ann) return
+    activePageRef.current = pageNum
+    setSelectedAnnId(ann.id)
+    const x = Math.min(e.clientX, window.innerWidth - 176)
+    const y = Math.min(e.clientY, window.innerHeight - 348)
+    setContextMenu({ x, y, annId: ann.id, pageNum })
+  })
+  const onPageLeave = useStableCallback((pageNum: number) => {
+    if (activeTool === 'eraser' && eraserCursorDivRef.current) {
+      eraserCursorDivRef.current.style.display = 'none'
+      if (eraserHoverIdsRef.current.size) {
+        eraserHoverIdsRef.current.clear()
+        redrawPage(pageNum)
+      }
+    }
+  })
+
+  // Reconcile page nodes only when document geometry changes.
+  const pageStack = useMemo(() => Array.from({ length: pdfFile?.pageCount ?? 0 }, (_, index) => {
+    const pageNum = index + 1
+    const dims = pageDimsMap.current.get(pageNum)
+    return (
+      <div
+        key={pageNum}
+        data-page={pageNum}
+        className="relative bg-white"
+        style={dims ? { width: dims.width, height: dims.height } : undefined}
+        ref={el => {
+          if (el) {
+            const existing = pageRefsMap.current.get(pageNum)
+            if (!existing || existing.container !== el) {
+              const pdfCanvas = el.querySelector<HTMLCanvasElement>('canvas.pdf-canvas')
+              const annCanvas = el.querySelector<HTMLCanvasElement>('canvas.ann-canvas')
+              const activeCanvas = el.querySelector<HTMLCanvasElement>('canvas.active-canvas')
+              if (pdfCanvas && annCanvas && activeCanvas) {
+                pageRefsMap.current.set(pageNum, { pdfCanvas, annCanvas, activeCanvas, container: el })
+              }
+            }
+          }
+        }}
+      >
+        <canvas
+          className="pdf-canvas block"
+          width={0}
+          height={0}
+        />
+        <canvas
+          className="ann-canvas absolute top-0 left-0"
+          width={0}
+          height={0}
+        />
+        <canvas
+          className="active-canvas absolute top-0 left-0"
+          width={0}
+          height={0}
+          style={{ touchAction: 'none', cursor: 'inherit' }}
+          onPointerDown={e => onPageDown(e, pageNum)}
+          onPointerMove={e => onPageMove(e, pageNum)}
+          onPointerUp={onPageUp}
+          onPointerCancel={onPageUp}
+          onContextMenu={e => onPageMenu(e, pageNum)}
+          onMouseLeave={() => onPageLeave(pageNum)}
+        />
+        {/* Eraser circle cursor rendered as fixed overlay at root level */}
+      </div>
+    )
+  }), [pdfFile, dimsReady, onPageDown, onPageMove, onPageUp, onPageMenu, onPageLeave])
+
+  const totalPageHeight = useMemo(() => {
+    let height = 0
+    for (const dims of pageDimsMap.current.values()) height += dims.height
+    return height
+  }, [pdfFile, dimsReady])
+
   if (!pdfFile) {
     const savedSession = loadSession()
     return (
@@ -5460,14 +5102,19 @@ export default function PdfAnnotateTool() {
             </button>
           </div>
         )}
-        <FileDropZone
+        {loadingFile ? (
+          <div role="status" className="flex flex-1 items-center justify-center gap-3 text-sm">
+            <span className="h-5 w-5 rounded-full border-2 border-teal-500 border-t-transparent animate-spin" />
+            Opening PDF…
+          </div>
+        ) : <FileDropZone
           onFiles={handleFiles}
           accept="application/pdf"
           multiple={false}
           label="Drop a PDF file here"
           description="Annotate with pencil, shapes, text & more"
           className="h-full"
-        />
+        />}
         {loadError && (
           <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/20">
             <p className="text-sm text-red-400 flex-1">{loadError}</p>
@@ -5487,9 +5134,9 @@ export default function PdfAnnotateTool() {
   const zoomPct = Math.round(zoom * 100)
   const activeDrawDef = DRAW_TOOLS.find(s => s.type === activeTool) || DRAW_TOOLS.find(s => s.type === activeDraw)!
   const ActiveDrawIcon = activeDrawDef.icon
-  const activeTextDef = TEXT_TOOLS.find(s => s.type === activeTool) || TEXT_TOOLS.find(s => s.type === activeText)!
-  const ActiveTextIcon = activeTextDef.icon
-  const unscaledPageGap = PAGE_GAP_PX / Math.max(zoom, 0.01)
+  // A fixed screen gap would scale during a pinch and reset on release.
+  // Keep this in page units on touch so even distant pages stay anchored.
+  const unscaledPageGap = isTouchDevice ? 16 : PAGE_GAP_PX / Math.max(zoom, 0.01)
 
   // Helper: select a tool inside the drawer and auto-close if not pinned
   const selectToolInDrawer = (action: () => void): void => {
@@ -5502,16 +5149,7 @@ export default function PdfAnnotateTool() {
   // affect layout — the transform child's layout width/height always equal
   // the unscaled doc dimensions.
   const naturalW = maxCanvasWidthRef.current
-  const naturalH = (() => {
-    if (!pdfFile) return 0
-    let totalH = 0
-    for (let p = 1; p <= pdfFile.pageCount; p++) {
-      const d = pageDimsMap.current.get(p)
-      if (d) totalH += d.height
-    }
-    totalH += Math.max(0, pdfFile.pageCount - 1) * unscaledPageGap
-    return totalH
-  })()
+  const naturalH = totalPageHeight + Math.max(0, pdfFile.pageCount - 1) * unscaledPageGap
   // Scaled layout wrapper dimensions. The zoom layout wrapper has an
   // EXPLICIT size at the scaled value so the scroll container measures in
   // scaled units (matching what `scrollLeft`/`scrollTop` must represent for
@@ -5521,15 +5159,112 @@ export default function PdfAnnotateTool() {
   const innerScaledH = pdfFile && naturalH > 0 ? naturalH * zoom : 0
 
   // Get the editing text annotation for textarea overlay
-  const editingAnn = editingTextId ? getAnnotation(editingTextId) : null
-  const selectedAnn = selectedAnnId ? getAnnotation(selectedAnnId) : null
+  const editingAnn = editingTextId ? getAnnotation(editingTextId, annPageMap.get(editingTextId)) : null
+  const selectedAnn = selectedAnnId ? getAnnotation(selectedAnnId, annPageMap.get(selectedAnnId)) : null
   const isTextAnnSelected = selectedAnn && (selectedAnn.type === 'text' || selectedAnn.type === 'callout')
   const isShapeAnnSelected = selectedAnn && !isTextAnnSelected
 
   // Properties bar context
   const showPropsForTool = activeTool !== 'select' && activeTool !== 'eraser' && activeTool !== 'measure' && activeTool !== 'stamp' && activeTool !== 'imageStamp' && activeTool !== 'crop' && activeTool !== 'note' && activeTool !== 'ocrRegion'
   const showPropsForSelection = activeTool === 'select' && selectedAnn
-  const showTextProps = (isTextAnnSelected && activeTool === 'select') || activeTool === 'text' || activeTool === 'callout'
+  const textTarget = editingAnn ?? (isTextAnnSelected ? selectedAnn : null)
+  const textPage = textTarget ? findAnnotationPage(textTarget.id) : null
+  const showTextProps = !!textTarget || isTextTool
+  const isCallout = (textTarget?.type ?? activeTool) === 'callout'
+  const textFormat = textTarget ?? {
+    color, fontSize, fontFamily, bold, italic, underline, strikethrough, textAlign,
+    superscript, subscript, listType, opacity: opacity / 100, lineHeight: lineSpacing,
+    borderColor: calloutBorder, backgroundColor: isCallout ? calloutFill : textBgColor ?? undefined,
+  }
+  const applyFormat = (patch: Partial<Annotation>) => {
+    if (patch.color) { setColor(patch.color); addRecentColor(patch.color) }
+    if (patch.borderColor) setCalloutBorder(patch.borderColor)
+    if ('backgroundColor' in patch) {
+      if (isCallout) setCalloutFill(patch.backgroundColor)
+      else setTextBgColor(patch.backgroundColor ?? null)
+    }
+    if (patch.opacity !== undefined) setOpacity(Math.round(patch.opacity * 100))
+    if (patch.fontFamily) setFontFamily(patch.fontFamily)
+    if (patch.fontSize) setFontSize(patch.fontSize)
+    if (patch.lineHeight) setLineSpacing(patch.lineHeight)
+    if (patch.textAlign) setTextAlign(patch.textAlign)
+    if (patch.listType) setListType(patch.listType)
+    if (patch.bold !== undefined) setBold(patch.bold)
+    if (patch.italic !== undefined) setItalic(patch.italic)
+    if (patch.underline !== undefined) setUnderline(patch.underline)
+    if (patch.strikethrough !== undefined) setStrikethrough(patch.strikethrough)
+    if (patch.superscript !== undefined) setSuperscript(patch.superscript)
+    if (patch.subscript !== undefined) setSubscript(patch.subscript)
+    if (textTarget && textPage) {
+      // Legacy callouts used one color. Preserve their current border on the first text color change.
+      if (isCallout && patch.color && !textTarget.borderColor) patch.borderColor = textTarget.color
+      updateAnnotation(textTarget.id, patch, textPage)
+    }
+  }
+  const addArrow = () => {
+    const dims = textPage && pageDimsMap.current.get(textPage)
+    if (!textTarget || !dims || !textPage) return
+    const arrows = [...(textTarget.arrows ?? []), nextArrow(textTarget, dims)]
+    updateAnnotation(textTarget.id, { arrows }, textPage)
+    setSelectedArrowIdx(arrows.length - 1)
+  }
+  const removeArrow = (index: number) => {
+    if (!textTarget || !textPage) return
+    updateAnnotation(textTarget.id, { arrows: textTarget.arrows?.filter((_, i) => i !== index) }, textPage)
+    setSelectedArrowIdx(null)
+  }
+  const moveArrows = (points: Point[], final: boolean) => {
+    const dims = textPage && pageDimsMap.current.get(textPage)
+    if (!textPage || !textTarget || !dims) return
+    const arrows = points.map(p => ({
+      x: Math.max(0, Math.min(dims.width, p.x)), y: Math.max(0, Math.min(dims.height, p.y)),
+    }))
+    const update = final ? updateAnnotation : updateAnnotationSilent
+    update(textTarget.id, { arrows }, textPage)
+  }
+  const textTools = (drawer: boolean) => TEXT_TOOLS.map(({ type, label, icon: Icon }) => {
+    const full = drawer || toolbarExpanded
+    const choose = () => { setActiveTool(type); setActiveText(type) }
+    return <button key={type} type="button" title={label} aria-label={label} aria-pressed={activeTool === type}
+      onClick={() => drawer ? selectToolInDrawer(choose) : choose()}
+      className={`flex items-center rounded-lg transition-colors ${full ? 'gap-2 px-2.5 py-2 w-full' : 'justify-center p-1.5'}
+        ${activeTool === type ? 'bg-[#14B8A6]/15 text-[#5EEAD4] ring-1 ring-inset ring-[#14B8A6]/30' : 'text-white/65 hover:text-white hover:bg-white/[0.06]'}`}>
+      <Icon size={full ? 15 : 16} />
+      {full && <><span className="text-xs">{type === 'text' ? 'Text' : 'Callout'}</span>
+        <span className="ml-auto text-[10px] opacity-60">{type === 'text' ? 'T' : 'O'}</span></>}
+    </button>
+  })
+
+  const textField = editingAnn && textPage && (
+    <textarea data-text-controls key={editingAnn.id} ref={textareaRef}
+      aria-label={isCallout ? 'Callout text' : 'Text box'}
+      className={isMobile ? '' : 'mt-text-editor'}
+      placeholder={isCallout ? 'Type a callout…' : 'Type here…'}
+      value={editingAnn.text ?? ''}
+      onChange={e => updateAnnotation(editingAnn.id, { text: e.target.value }, textPage)}
+      onKeyDown={e => {
+        if (e.nativeEvent.isComposing) return
+        if (e.key === 'Escape' || (e.key === 'Enter' && (e.metaKey || e.ctrlKey))) {
+          e.preventDefault()
+          e.stopPropagation()
+          commitTextEditing()
+        }
+      }}
+      style={isMobile ? undefined : {
+        '--ring': `${1.5 / zoom}px`,
+        left: editingAnn.points[0].x, top: editingAnn.points[0].y,
+        width: editingAnn.width, height: editingAnn.height,
+        fontSize: (editingAnn.fontSize ?? 16) * (editingAnn.superscript || editingAnn.subscript ? 0.6 : 1),
+        fontFamily: `"${editingAnn.fontFamily ?? 'Arial'}", sans-serif`,
+        fontWeight: editingAnn.bold ? 'bold' : 'normal',
+        fontStyle: editingAnn.italic ? 'italic' : 'normal',
+        textDecoration: [editingAnn.underline && 'underline', editingAnn.strikethrough && 'line-through'].filter(Boolean).join(' ') || 'none',
+        textAlign: editingAnn.textAlign ?? 'left', color: editingAnn.color,
+        backgroundColor: isCallout ? editingAnn.backgroundColor ?? '#ffffff' : 'transparent',
+        lineHeight: String(editingAnn.lineHeight ?? 1.3), letterSpacing: 0, opacity: editingAnn.opacity,
+        padding: isCallout ? 4 : 0, transform: editingAnn.rotation ? `rotate(${editingAnn.rotation}deg)` : undefined,
+      } as React.CSSProperties} />
+  )
   const showStrokeWidth = (isShapeAnnSelected && activeTool === 'select') ||
     (activeTool !== 'select' && activeTool !== 'text' && activeTool !== 'callout' && activeTool !== 'eraser' && activeTool !== 'measure' && activeTool !== 'textHighlight' && activeTool !== 'textStrikethrough' && activeTool !== 'stamp' && activeTool !== 'imageStamp' && activeTool !== 'crop' && activeTool !== 'note' && activeTool !== 'ocrRegion')
   const showOpacity = showPropsForTool || (activeTool === 'select' && selectedAnn != null)
@@ -5552,7 +5287,7 @@ export default function PdfAnnotateTool() {
           onSelectTool={(tool: MobileCoreTool) => {
             if (tool === 'pencil') { setActiveTool('pencil'); setActiveDraw('pencil') }
             else if (tool === 'highlighter') { setActiveTool('highlighter'); setActiveHighlight('highlighter') }
-            else if (tool === 'text') { setActiveTool('text'); setActiveText('text') }
+            else if (tool === 'text' || tool === 'callout') { setActiveTool(tool); setActiveText(tool) }
             else setActiveTool(tool)
           }}
           onLongPressTool={(tool, x, y) => {
@@ -5560,7 +5295,7 @@ export default function PdfAnnotateTool() {
             // the currently-active one.
             if (tool === 'pencil') { setActiveTool('pencil'); setActiveDraw('pencil') }
             else if (tool === 'highlighter') { setActiveTool('highlighter'); setActiveHighlight('highlighter') }
-            else if (tool === 'text') { setActiveTool('text'); setActiveText('text') }
+            else if (tool === 'text' || tool === 'callout') { setActiveTool(tool); setActiveText(tool) }
             else setActiveTool(tool)
             setMobileLongPressPopover({ tool, x, y })
           }}
@@ -5748,14 +5483,7 @@ export default function PdfAnnotateTool() {
         <Button variant="ghost" size="sm" onClick={() => setEmailModalOpen(true)} icon={<Mail size={12} />}>
           Email
         </Button>
-        <Button variant="ghost" size="sm" disabled={isPrinting} onClick={async () => {
-          setIsPrinting(true)
-          try {
-            await printAnnotatedPDF(pageRefsMap.current, pdfFile.pageCount, pageDimsMap.current)
-          } finally {
-            setIsPrinting(false)
-          }
-        }} icon={<Printer size={12} />}>
+        <Button variant="ghost" size="sm" disabled={isPrinting} onClick={handlePrint} icon={<Printer size={12} />}>
           {isPrinting ? 'Printing...' : 'Print'}
         </Button>
         <Button variant="ghost" size="sm" onClick={async () => {
@@ -5854,11 +5582,19 @@ export default function PdfAnnotateTool() {
         </div>
       )}
 
+      {showTextProps && <TextToolbar callout={isCallout} format={textFormat} selected={!!textTarget}
+        editing={!!editingAnn} arrowCount={textTarget?.arrows?.length ?? 0}
+        onFormat={applyFormat} onDone={() => commitTextEditing()} refocus={refocusText}
+        onEdit={() => { if (textTarget) enterEditMode(textTarget.id) }}
+        onAddArrow={addArrow} onRemoveArrow={() => removeArrow(selectedArrowIdx ?? (textTarget?.arrows?.length ?? 1) - 1)} />}
+      {isMobile && textField && <div className="mt-text-mobile">{textField}</div>}
+
       {/* ── Contextual Properties Bar ── */}
       {/* Hidden on mobile (long-press popover replaces it) AND in focus
           mode (same rule as the top bar). */}
-      {!isMobile && !focusMode && (
-      <div className="flex items-center gap-2 px-3 py-1 border-b border-white/[0.06] flex-shrink-0 min-h-[28px]">
+      {!showTextProps && !isMobile && !focusMode && (
+      <div className="flex items-center gap-2 px-3 py-1 border-b border-white/[0.06] flex-shrink-0"
+        style={{ minHeight: isTouchDevice ? 49 : 45 }}>
         {/* Color picker */}
         {showColorPicker && (
           <ColorPicker
@@ -6019,218 +5755,6 @@ export default function PdfAnnotateTool() {
           </button>
         )}
 
-        {/* Text formatting controls */}
-        {showTextProps && (
-          <>
-            <div className="w-px h-5 bg-white/[0.08]" />
-            {/* Font family picker with preview */}
-            {(() => {
-              const fontPickerRef = fontPickerRefStable
-              return (
-                <div className="relative" ref={fontPickerRef}>
-                  <button
-                    onMouseDown={e => e.preventDefault()}
-                    onClick={() => setFontPickerOpen(o => !o)}
-                    className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] bg-dark-surface border border-white/[0.1] rounded text-white max-w-[120px] hover:border-white/20 transition-colors"
-                    title="Font family"
-                  >
-                    <span className="truncate" style={{ fontFamily }}>{fontFamily}</span>
-                    <ChevronDown size={10} className={`shrink-0 transition-transform ${fontPickerOpen ? 'rotate-180' : ''}`} />
-                  </button>
-                  {fontPickerOpen && (
-                    <div className="absolute top-full left-0 mt-1 w-52 max-h-64 overflow-y-auto bg-dark-surface border border-white/[0.12] rounded-lg shadow-xl z-[9999] py-1">
-                      {FONT_GROUPS.map((group, gi) => (
-                        <div key={group.label}>
-                          {gi > 0 && <div className="h-px bg-white/[0.06] mx-2 my-1" />}
-                          <div className="px-2.5 py-1 text-[9px] font-medium text-white/30 uppercase tracking-wider">{group.label}</div>
-                          {group.fonts.map(ff => (
-                            <button
-                              key={ff}
-                              onMouseDown={e => e.preventDefault()}
-                              className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[11px] transition-colors ${
-                                fontFamily === ff
-                                  ? 'bg-white/[0.08] text-white'
-                                  : 'text-white/70 hover:bg-white/[0.05] hover:text-white'
-                              }`}
-                              onClick={() => {
-                                setFontFamily(ff)
-                                if (editingTextId) updateAnnotation(editingTextId, { fontFamily: ff })
-                                else if (selectedAnnId) {
-                                  const ann = getAnnotation(selectedAnnId)
-                                  if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { fontFamily: ff })
-                                }
-                                setFontPickerOpen(false)
-                              }}
-                            >
-                              <span className="flex-1 truncate" style={{ fontFamily: ff }}>{ff}</span>
-                              {fontFamily === ff && <Check size={12} className="shrink-0 text-[#14B8A6]" />}
-                            </button>
-                          ))}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )
-            })()}
-            <select value={[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 64, 72].includes(fontSize) ? fontSize : ''}
-              onChange={e => {
-                const fs = Number(e.target.value)
-                if (fs) {
-                  setFontSize(fs)
-                  if (editingTextId) updateAnnotation(editingTextId, { fontSize: fs })
-                  else if (selectedAnnId) {
-                    const ann = getAnnotation(selectedAnnId)
-                    if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { fontSize: fs })
-                  }
-                }
-              }}
-              className="w-14 px-0.5 py-0.5 text-[10px] bg-dark-surface border border-white/[0.1] rounded text-white">
-              {[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 64, 72].map(s => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-              {![8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 64, 72].includes(fontSize) && (
-                <option value={fontSize}>{fontSize}</option>
-              )}
-            </select>
-            <div className="flex items-center gap-0.5">
-              {([
-                { key: 'bold' as const, Icon: Bold, label: 'Bold (Ctrl+B)', val: bold, set: setBold },
-                { key: 'italic' as const, Icon: Italic, label: 'Italic (Ctrl+I)', val: italic, set: setItalic },
-                { key: 'underline' as const, Icon: Underline, label: 'Underline (Ctrl+U)', val: underline, set: setUnderline },
-                { key: 'strikethrough' as const, Icon: Strikethrough, label: 'Strikethrough (Ctrl+Shift+X)', val: strikethrough, set: setStrikethrough },
-              ] as const).map(({ key, Icon, label, val, set }) => (
-                <button key={key} onMouseDown={e => e.preventDefault()} onClick={() => {
-                  const next = !val
-                  set(next)
-                  if (editingTextId) updateAnnotation(editingTextId, { [key]: next })
-                  else if (selectedAnnId) {
-                    const ann = getAnnotation(selectedAnnId)
-                    if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { [key]: next })
-                  }
-                }} title={label}
-                  className={`p-1 rounded transition-colors ${
-                    val ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/40 hover:text-white/70'
-                  }`}>
-                  <Icon size={13} />
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-0.5">
-              {([
-                { align: 'left' as const, Icon: AlignLeft, label: 'Align Left' },
-                { align: 'center' as const, Icon: AlignCenter, label: 'Align Center' },
-                { align: 'right' as const, Icon: AlignRight, label: 'Align Right' },
-                { align: 'justify' as const, Icon: AlignJustify, label: 'Justify' },
-              ] as const).map(({ align, Icon, label }) => (
-                <button key={align} onMouseDown={e => e.preventDefault()} onClick={() => {
-                  setTextAlign(align)
-                  if (editingTextId) updateAnnotation(editingTextId, { textAlign: align })
-                  else if (selectedAnnId) {
-                    const ann = getAnnotation(selectedAnnId)
-                    if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { textAlign: align })
-                  }
-                }} title={label}
-                  className={`p-1 rounded transition-colors ${
-                    textAlign === align ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/40 hover:text-white/70'
-                  }`}>
-                  <Icon size={13} />
-                </button>
-              ))}
-            </div>
-            <button onMouseDown={e => e.preventDefault()} onClick={() => {
-              const next = textBgColor ? null : color
-              setTextBgColor(next)
-              if (editingTextId) updateAnnotation(editingTextId, { backgroundColor: next || undefined })
-              else if (selectedAnnId) {
-                const ann = getAnnotation(selectedAnnId)
-                if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { backgroundColor: next || undefined })
-              }
-            }} title="Text background highlight"
-              className={`p-1 rounded transition-colors ${
-                textBgColor ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/40 hover:text-white/70'
-              }`}>
-              <Paintbrush size={13} />
-            </button>
-            <select value={lineSpacing} onChange={e => {
-              const lh = parseFloat(e.target.value)
-              setLineSpacing(lh)
-              if (editingTextId) updateAnnotation(editingTextId, { lineHeight: lh })
-              else if (selectedAnnId) {
-                const ann = getAnnotation(selectedAnnId)
-                if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { lineHeight: lh })
-              }
-            }} title="Line spacing"
-              className="px-1 py-0.5 text-[10px] bg-dark-surface border border-white/[0.1] rounded text-white">
-              {[1.0, 1.15, 1.3, 1.5, 2.0].map(v => (
-                <option key={v} value={v}>{v === 1.3 ? '1.3 (default)' : v.toString()}</option>
-              ))}
-            </select>
-            <div className="flex items-center gap-0.5">
-              <button onMouseDown={e => e.preventDefault()} onClick={() => {
-                const next = !superscript
-                setSuperscript(next)
-                if (next) setSubscript(false)
-                if (editingTextId) updateAnnotation(editingTextId, { superscript: next, ...(next ? { subscript: false } : {}) })
-                else if (selectedAnnId) {
-                  const ann = getAnnotation(selectedAnnId)
-                  if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { superscript: next, ...(next ? { subscript: false } : {}) })
-                }
-              }} title="Superscript"
-                className={`p-1 rounded transition-colors ${
-                  superscript ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/40 hover:text-white/70'
-                }`}>
-                <Superscript size={13} />
-              </button>
-              <button onMouseDown={e => e.preventDefault()} onClick={() => {
-                const next = !subscript
-                setSubscript(next)
-                if (next) setSuperscript(false)
-                if (editingTextId) updateAnnotation(editingTextId, { subscript: next, ...(next ? { superscript: false } : {}) })
-                else if (selectedAnnId) {
-                  const ann = getAnnotation(selectedAnnId)
-                  if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { subscript: next, ...(next ? { superscript: false } : {}) })
-                }
-              }} title="Subscript"
-                className={`p-1 rounded transition-colors ${
-                  subscript ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/40 hover:text-white/70'
-                }`}>
-                <Subscript size={13} />
-              </button>
-            </div>
-            <div className="flex items-center gap-0.5">
-              <button onMouseDown={e => e.preventDefault()} onClick={() => {
-                const next = listType === 'bullet' ? 'none' : 'bullet'
-                setListType(next)
-                if (editingTextId) updateAnnotation(editingTextId, { listType: next })
-                else if (selectedAnnId) {
-                  const ann = getAnnotation(selectedAnnId)
-                  if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { listType: next })
-                }
-              }} title="Bullet list"
-                className={`p-1 rounded transition-colors ${
-                  listType === 'bullet' ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/40 hover:text-white/70'
-                }`}>
-                <List size={13} />
-              </button>
-              <button onMouseDown={e => e.preventDefault()} onClick={() => {
-                const next = listType === 'numbered' ? 'none' : 'numbered'
-                setListType(next)
-                if (editingTextId) updateAnnotation(editingTextId, { listType: next })
-                else if (selectedAnnId) {
-                  const ann = getAnnotation(selectedAnnId)
-                  if (ann && (ann.type === 'text' || ann.type === 'callout')) updateAnnotation(selectedAnnId, { listType: next })
-                }
-              }} title="Numbered list"
-                className={`p-1 rounded transition-colors ${
-                  listType === 'numbered' ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/40 hover:text-white/70'
-                }`}>
-                <ListOrdered size={13} />
-              </button>
-            </div>
-          </>
-        )}
-
         {/* Eraser controls */}
         {showEraserControls && (
           <>
@@ -6379,7 +5903,7 @@ export default function PdfAnnotateTool() {
           ref={scrollRef}
           data-testid="pdf-scroll"
           className="flex-1 overflow-auto bg-black/20 relative"
-          style={{ overscrollBehavior: 'contain' }}
+          style={{ overscrollBehavior: 'contain', overflowAnchor: 'none', touchAction: 'pan-x pan-y' }}
         >
           {/*
             Focus-mode corner exit button — faint by default, more visible
@@ -6465,24 +5989,20 @@ export default function PdfAnnotateTool() {
             minWidth: '100%',
             minHeight: '100%',
             boxSizing: 'border-box',
-            paddingTop: 24,
-            paddingBottom: 24,
-            // Touch devices (incl. iPad): NO horizontal auto-centering. The
-            // centering padding changes with content width as you zoom, which
-            // shifted the page left/right on pinch. Fixed padding → nothing to
-            // shift. Mouse/desktop keeps centering (it doesn't pinch-zoom).
-            paddingLeft: isTouchDevice ? 24 : (innerScaledW ? `max(24px, calc((100% - ${innerScaledW}px) / 2))` : 24),
-            paddingRight: isTouchDevice ? 24 : (innerScaledW ? `max(24px, calc((100% - ${innerScaledW}px) / 2))` : 24),
+            padding: 24,
           }}>
           <div
             ref={gestureTransformRef}
             data-testid="pdf-gesture-layer"
-            style={{ transformOrigin: '0 0' }}
+            style={{ transformOrigin: '0 0', width: innerScaledW || undefined, marginInline: 'auto' }}
           >
           <div
             ref={zoomLayoutRef}
             style={{
-                width: innerScaledW || undefined,
+              // Prevent the unscaled absolute child from extending the native
+              // scroll range when zoomed below 100%.
+              overflow: 'clip',
+              width: innerScaledW || undefined,
               height: innerScaledH || undefined,
               position: 'relative',
             }}
@@ -6495,67 +6015,9 @@ export default function PdfAnnotateTool() {
             transform: `scale(${zoom})`,
             transformOrigin: '0 0',
             gap: unscaledPageGap,
+            cursor: canvasCursor || (activeTool === 'select' && selectedAnnId ? 'default' : CURSOR_MAP[activeTool]),
           }} className="flex flex-col items-center">
-            {Array.from({ length: pdfFile.pageCount }, (_, i) => i + 1).map(pageNum => {
-              const dims = pageDimsMap.current.get(pageNum)
-              return (
-                <div
-                  key={pageNum}
-                  data-page={pageNum}
-                  className="relative bg-white"
-                  style={dims ? { width: dims.width, height: dims.height } : undefined}
-                  ref={el => {
-                    if (el) {
-                      const existing = pageRefsMap.current.get(pageNum)
-                      if (!existing || existing.container !== el) {
-                        const pdfCanvas = el.querySelector<HTMLCanvasElement>('canvas.pdf-canvas')
-                        const annCanvas = el.querySelector<HTMLCanvasElement>('canvas.ann-canvas')
-                        const activeCanvas = el.querySelector<HTMLCanvasElement>('canvas.active-canvas')
-                        if (pdfCanvas && annCanvas && activeCanvas) {
-                          pageRefsMap.current.set(pageNum, { pdfCanvas, annCanvas, activeCanvas, container: el })
-                        }
-                      }
-                    }
-                  }}
-                >
-                  <canvas
-                    className="pdf-canvas block"
-                    width={0}
-                    height={0}
-                  />
-                  <canvas
-                    className="ann-canvas absolute top-0 left-0"
-                    width={0}
-                    height={0}
-                    style={{ mixBlendMode: 'multiply' }}
-                  />
-                  <canvas
-                    className="active-canvas absolute top-0 left-0"
-                    width={0}
-                    height={0}
-                    style={{ touchAction: 'none', cursor: canvasCursor || (activeTool === 'select' && selectedAnnId ? 'default' : CURSOR_MAP[activeTool]) }}
-                    onPointerDown={e => handlePointerDown(e, pageNum)}
-                    onPointerMove={e => handlePointerMove(e, pageNum)}
-                    onPointerUp={handlePointerUp}
-                    onPointerCancel={handlePointerUp}
-                    onContextMenu={e => {
-                      e.preventDefault()
-                      const pt = getPointForPage(pageNum, e)
-                      const ann = findAnnotationAt(pt, pageNum)
-                      if (!ann) return
-                      setSelectedAnnId(ann.id)
-                      // Clamp to viewport so menu doesn't go off-screen
-                      const menuW = 168, menuH = 340
-                      const cx = Math.min(e.clientX, window.innerWidth - menuW - 8)
-                      const cy = Math.min(e.clientY, window.innerHeight - menuH - 8)
-                      setContextMenu({ x: cx, y: cy, annId: ann.id, pageNum })
-                    }}
-                    onMouseLeave={() => { if (activeTool === 'eraser') if (eraserCursorDivRef.current) eraserCursorDivRef.current.style.display = 'none' }}
-                  />
-                  {/* Eraser circle cursor rendered as fixed overlay at root level */}
-                </div>
-              )
-            })}
+            {pageStack}
           </div>
           </div>
           </div>
@@ -6691,35 +6153,7 @@ export default function PdfAnnotateTool() {
                 <span className="text-xs truncate">Strikethrough</span>
               </button>
 
-              {/* Text tools dropdown (inline) */}
-              <div className="relative">
-                <button
-                  onClick={() => { if (!isTextTool) setActiveTool(activeText); setDrawerTextOpen(o => !o) }}
-                  title={activeTextDef.label}
-                  className={`flex items-center gap-2 px-2.5 py-2 w-full rounded-lg transition-colors ${
-                    isTextTool
-                      ? 'bg-[#14B8A6]/15 text-[#14B8A6] ring-1 ring-inset ring-[#14B8A6]/30'
-                      : 'text-white/50 hover:text-white hover:bg-white/[0.06]'
-                  }`}>
-                  <ActiveTextIcon size={15} />
-                  <span className="text-xs truncate">{activeTextDef.label}</span>
-                  <ChevronDown size={10} className={`ml-auto opacity-40 transition-transform ${drawerTextOpen ? 'rotate-180' : ''}`} />
-                </button>
-                {drawerTextOpen && (
-                  <div className="ml-4 border-l border-white/[0.06] pl-2 py-1">
-                    {TEXT_TOOLS.map(s => (
-                      <button key={s.type}
-                        onClick={() => selectToolInDrawer(() => { setActiveTool(s.type); setActiveText(s.type); setDrawerTextOpen(false) })}
-                        className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded transition-colors ${
-                          activeTool === s.type ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/60 hover:text-white hover:bg-white/[0.06]'
-                        }`}>
-                        <s.icon size={14} />
-                        {s.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              {textTools(true)}
 
               {/* Eraser */}
               <button onClick={() => selectToolInDrawer(() => setActiveTool('eraser'))} title="Eraser (E)"
@@ -7052,41 +6486,7 @@ export default function PdfAnnotateTool() {
               )}
             </button>
 
-            {/* Text tools dropdown */}
-            <div ref={textDropdownRef} className="relative">
-              <button
-                onClick={() => { if (!isTextTool) setActiveTool(activeText); setTextDropdownOpen(o => !o) }}
-                title={activeTextDef.label}
-                className={`flex items-center rounded-lg transition-colors ${
-                  toolbarExpanded ? 'gap-2 px-2.5 py-2 w-full' : 'justify-center p-1.5'
-                } ${
-                  isTextTool
-                    ? 'bg-[#14B8A6]/15 text-[#14B8A6] ring-1 ring-inset ring-[#14B8A6]/30'
-                    : 'text-white/50 hover:text-white hover:bg-white/[0.06]'
-                }`}>
-                <ActiveTextIcon size={toolbarExpanded ? 15 : 16} />
-                {toolbarExpanded && (
-                  <>
-                    <span className="text-xs truncate">{activeTextDef.label}</span>
-                    <ChevronDown size={10} className="ml-auto opacity-40" />
-                  </>
-                )}
-              </button>
-              {textDropdownOpen && (
-                <div className="absolute top-0 right-full mr-1 bg-[#001a24] border border-white/[0.1] rounded-lg shadow-lg z-50 py-1 min-w-[140px]">
-                  {TEXT_TOOLS.map(s => (
-                    <button key={s.type}
-                      onClick={() => { setActiveTool(s.type); setActiveText(s.type); setTextDropdownOpen(false) }}
-                      className={`w-full flex items-center gap-2 px-3 py-1.5 text-xs transition-colors ${
-                        activeTool === s.type ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : 'text-white/60 hover:text-white hover:bg-white/[0.06]'
-                      }`}>
-                      <s.icon size={14} />
-                      {s.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            {textTools(false)}
 
             {/* Eraser */}
             <button onClick={() => setActiveTool('eraser')} title="Eraser (E)"
@@ -7359,166 +6759,13 @@ export default function PdfAnnotateTool() {
         )}
       </div>
 
-      {/* ── Fixed-position textarea overlay (Konva.js pattern: positioned via screen coords) ── */}
-      {editingTextId && editingAnn && editingAnn.width && editingAnn.height && (() => {
-        const page = findAnnotationPage(editingTextId)
-        if (page === null) return null
-        const activeCanvas = pageRefsMap.current.get(page)?.annCanvas
-        if (!activeCanvas) return null
-        const canvasRect = activeCanvas.getBoundingClientRect()
-        // Screen position = canvas bounding rect + annotation coords * zoom
-        const screenLeft = canvasRect.left + editingAnn.points[0].x * zoom
-        const screenTop = canvasRect.top + editingAnn.points[0].y * zoom
-        return (
-          <textarea
-            ref={textareaRef}
-            value={editingTextValue}
-            onChange={e => {
-              setEditingTextValue(e.target.value)
-              if (textareaRef.current && editingTextId) {
-                requestAnimationFrame(() => {
-                  const taEl = textareaRef.current
-                  if (!taEl || !editingTextId) return
-                  const prev = taEl.style.height
-                  taEl.style.height = '0px'
-                  // scrollHeight is in annotation-space (CSS transform doesn't affect layout metrics)
-                  const needed = Math.max(DEFAULT_TEXTBOX_H, taEl.scrollHeight)
-                  taEl.style.height = prev
-                  if (Math.abs(needed - (editingAnn?.height || 0)) > 1) {
-                    updateAnnotationSilent(editingTextId, { height: needed })
-                  }
-                })
-              }
-            }}
-            onKeyDown={e => {
-              if (e.key === 'Escape') {
-                e.preventDefault()
-                e.nativeEvent.stopImmediatePropagation()
-                escapeCommittedRef.current = true
-                commitTextEditing(true)
-              }
-            }}
-            onBlur={() => {
-              if (escapeCommittedRef.current) {
-                escapeCommittedRef.current = false
-                return
-              }
-              blurTimeoutRef.current = setTimeout(() => {
-                blurTimeoutRef.current = null
-                commitTextEditing(true)
-              }, 100)
-            }}
-            style={{
-              position: 'fixed',
-              left: screenLeft,
-              top: screenTop,
-              width: editingAnn.width,
-              height: editingAnn.height,
-              fontSize: editingAnn.fontSize || (editingAnn.type === 'callout' ? 14 : DEFAULT_FONT_SIZE),
-              fontFamily: `"${editingAnn.fontFamily || 'Arial'}", sans-serif`,
-              fontWeight: editingAnn.bold ? 'bold' : 'normal',
-              fontStyle: editingAnn.italic ? 'italic' : 'normal',
-              textDecoration: [editingAnn.underline && 'underline', editingAnn.strikethrough && 'line-through'].filter(Boolean).join(' ') || 'none',
-              textAlign: editingAnn.textAlign || 'left',
-              color: editingAnn.type === 'callout' ? (editingAnn.color || '#000000') : editingAnn.color,
-              backgroundColor: editingAnn.type === 'callout' ? '#ffffff' : 'transparent',
-              lineHeight: String(editingAnn.lineHeight || 1.3),
-              letterSpacing: '0px',
-              wordBreak: 'break-word',
-              whiteSpace: 'pre-wrap',
-              opacity: editingAnn.type === 'callout' ? 1 : editingAnn.opacity,
-              padding: editingAnn.type === 'callout' ? '4px' : '0',
-              transform: `scale(${zoom})`,
-              transformOrigin: 'left top',
-              zIndex: 55,
-            }}
-            className={`border-2 border-[#3B82F6] outline-none resize-none font-sans m-0 overflow-hidden ${
-              editingAnn.type === 'callout' ? '' : 'bg-transparent p-0'
-            }`}
-            placeholder="Type here..."
-          />
-        )
-      })()}
-
-      {/* ── Floating formatting toolbar for text editing ────────── */}
-      {/*
-        On mobile, the FloatingToolbar is hidden entirely — its horizontal
-        layout (B/I/U/S + align + font size + color picker + lists) does
-        not fit a 390px-wide viewport cleanly, and its color popover was
-        reported as stacking vertically and taking over the top of the
-        screen. Mobile users get the MobileLongPressPopover for
-        color/size/opacity and the drawer for everything else.
-      */}
-      {!isMobile && editingTextId && editingAnn && (() => {
-        const page = findAnnotationPage(editingTextId)
-        if (page === null) return null
-        const activeCanvas = pageRefsMap.current.get(page)?.annCanvas
-        if (!activeCanvas) return null
-        const canvasRect = activeCanvas.getBoundingClientRect()
-        const annX = editingAnn.points[0].x * zoom
-        const annY = editingAnn.points[0].y * zoom
-        const annW = (editingAnn.width || DEFAULT_TEXTBOX_W) * zoom
-        const screenCenterX = canvasRect.left + annX + annW / 2
-        const screenTopY = canvasRect.top + annY
-        const spaceAbove = screenTopY > 50
-        const toolbarX = Math.max(200, Math.min(window.innerWidth - 200, screenCenterX))
-        const toolbarY = spaceAbove ? screenTopY - 8 : screenTopY + (editingAnn.height || DEFAULT_TEXTBOX_H) * zoom + 8
-        return (
-          <div style={{ position: 'fixed', left: toolbarX, top: toolbarY, transform: `translateX(-50%)${spaceAbove ? ' translateY(-100%)' : ''}`, zIndex: 60 }}>
-            <FloatingToolbar
-              x={0} y={0}
-              anchor={spaceAbove ? 'above' : 'below'}
-              bold={bold} italic={italic} underline={underline} strikethrough={strikethrough}
-              superscript={superscript} subscript={subscript}
-              textAlign={textAlign} fontSize={fontSize} color={color} listType={listType}
-              visible={true}
-              onToggleBold={() => {
-                const v = !bold; setBold(v)
-                if (editingTextId) updateAnnotation(editingTextId, { bold: v })
-              }}
-              onToggleItalic={() => {
-                const v = !italic; setItalic(v)
-                if (editingTextId) updateAnnotation(editingTextId, { italic: v })
-              }}
-              onToggleUnderline={() => {
-                const v = !underline; setUnderline(v)
-                if (editingTextId) updateAnnotation(editingTextId, { underline: v })
-              }}
-              onToggleStrikethrough={() => {
-                const v = !strikethrough; setStrikethrough(v)
-                if (editingTextId) updateAnnotation(editingTextId, { strikethrough: v })
-              }}
-              onToggleSuperscript={() => {
-                const v = !superscript; setSuperscript(v)
-                if (v) setSubscript(false)
-                if (editingTextId) updateAnnotation(editingTextId, { superscript: v, ...(v ? { subscript: false } : {}) })
-              }}
-              onToggleSubscript={() => {
-                const v = !subscript; setSubscript(v)
-                if (v) setSuperscript(false)
-                if (editingTextId) updateAnnotation(editingTextId, { subscript: v, ...(v ? { superscript: false } : {}) })
-              }}
-              onSetTextAlign={(align) => {
-                setTextAlign(align)
-                if (editingTextId) updateAnnotation(editingTextId, { textAlign: align })
-              }}
-              onChangeFontSize={(size) => {
-                setFontSize(size)
-                if (editingTextId) updateAnnotation(editingTextId, { fontSize: size })
-              }}
-              onChangeColor={(c) => {
-                setColor(c)
-                addRecentColor(c)
-                if (editingTextId) updateAnnotation(editingTextId, { color: c })
-              }}
-              onSetListType={(lt) => {
-                setListType(lt)
-                if (editingTextId) updateAnnotation(editingTextId, { listType: lt })
-              }}
-            />
-          </div>
-        )
-      })()}
+      {textPage && textTarget && pageRefsMap.current.has(textPage) && createPortal(<>
+        {!isMobile && textField}
+        {textTarget.type === 'callout' && selectedAnnIds.size <= 1 &&
+          <ArrowHandles points={textTarget.arrows ?? []} zoom={zoom}
+            selected={selectedArrowIdx} select={setSelectedArrowIdx} remove={removeArrow}
+            toPoint={e => getPointForPage(textPage, e)} move={moveArrows} />}
+      </>, pageRefsMap.current.get(textPage)!.container)}
 
       {/* ── Floating text selection toolbar ────────── */}
       {selectTextToolbar && (() => {
@@ -7655,10 +6902,12 @@ export default function PdfAnnotateTool() {
             <span>· {(measurements[currentPage] || []).length} meas</span>
           )}
           <span className="truncate">· {
+            editingTextId ? (isMobile ? 'Tap Done to finish' : 'Ctrl+Enter or Esc to finish') :
+            selectedAnn?.type === 'callout' ? 'Drag the box to move · Drag an arrow tip to aim' :
             selectedAnnId ? 'Arrows nudge · Del delete · Right-click menu' :
             activeTool === 'select' ? 'Click to select · Ctrl+A all' :
-            activeTool === 'text' ? 'Drag to create text' :
-            activeTool === 'callout' ? 'Drag to create callout' :
+            activeTool === 'text' ? (isTouchDevice ? 'Tap to type' : 'Click to type · Drag to size') :
+            activeTool === 'callout' ? (isTouchDevice ? 'Tap to place' : 'Click or drag to place · Add arrow to point') :
             activeTool === 'cloud' || activeTool === 'polygon' ? `${currentPtsRef.current.length} pts · Dbl-click close` :
             activeTool === 'measure' ? (
               measureMode === 'distance' ? 'Click two points' :
@@ -8129,24 +7378,11 @@ export default function PdfAnnotateTool() {
             setIsExporting(true)
             setExportError(null)
             try {
-              // 1. Build flattened PDF with annotations baked in
-              const flatBytes = await buildAnnotatedPdfBytes({
-                pdfFile, annotations, pageRotations, measurements,
-                calibration, cropRegions,
+              // Write the preview and edit data in a single serialization.
+              const reviewBytes = await buildAnnotatedPdfBytes({
+                pdfFile, annotations, layers, pageRotations, measurements, polyMeasurements, countGroups, calibration, cropRegions,
+                review: { commentThreads, stickyNotes },
               })
-              // 2. Embed annotation metadata so the reviewer can re-open for editing
-              const reviewBytes = await embedAnnotationData(new Uint8Array(flatBytes), {
-                version: 1,
-                annotations,
-                measurements,
-                polyMeasurements,
-                countGroups,
-                commentThreads,
-                stickyNotes,
-                calibration,
-                pageRotations,
-              })
-              // 3. Save to disk
               const blob = new Blob([reviewBytes], { type: 'application/pdf' })
               const fileName = `${pdfFile.name.replace(/\.pdf$/i, '')}-review.pdf`
               const pickerResult = await saveWithPicker(blob, fileName, {
@@ -8180,7 +7416,7 @@ export default function PdfAnnotateTool() {
           setIsExporting(true)
           try {
             const flatBytes = await buildAnnotatedPdfBytes({
-              pdfFile, annotations, pageRotations, measurements,
+              pdfFile, annotations, layers, pageRotations, measurements, polyMeasurements, countGroups,
               calibration, cropRegions,
             })
             const blob = new Blob([flatBytes], { type: 'application/pdf' })
@@ -8332,11 +7568,7 @@ export default function PdfAnnotateTool() {
           onRotateCCW={() => rotatePage(-90)}
           onRotateCW={() => rotatePage(90)}
           onEmail={() => setEmailModalOpen(true)}
-          onPrint={() => {
-            if (!pdfFile) return
-            printAnnotatedPDF(pageRefsMap.current, pdfFile.pageCount, pageDimsMap.current)
-              .catch((err: Error) => addToast({ type: 'error', message: err.message || 'Print failed' }))
-          }}
+          onPrint={handlePrint}
           onReport={async () => {
             if (!pdfFile) return
             try {

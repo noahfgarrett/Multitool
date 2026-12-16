@@ -1,6 +1,7 @@
+import { textLayout } from './textLayout.ts'
 import type { Point, Annotation, CalibrationState, Measurement } from './types.ts'
 import { HANDLE_SIZE } from './types.ts'
-import { wrapText, nearestPointOnRect, getHandles, getAnnotationBounds } from './geometry.ts'
+import { calloutArrow, getHandles, getAnnotationBounds } from './geometry.ts'
 import { getStroke } from 'perfect-freehand'
 
 // ── Cloud drawing helper ─────────────────────────────
@@ -64,57 +65,54 @@ export function drawSmoothPath(ctx: CanvasRenderingContext2D, pts: Point[], scal
 
 // ── Freehand stroke rendering (shared by live + committed) ──
 
-/**
- * Render a freehand stroke using perfect-freehand's variable-width algorithm.
- * Used for both live drawing (last=false) and committed rendering (last=true).
- */
-export function renderFreehandStroke(
-  ctx: CanvasRenderingContext2D,
-  points: Array<[number, number, number]>,
-  options: {
-    size: number
-    simulatePressure: boolean
-    last: boolean
-    color: string
-    opacity: number
-  },
-): void {
-  if (points.length < 2) return
+// Cache only committed paths. The annotation is immutable and the cache
+// retains at most one scale per stroke, even after repeated zoom changes.
+const inkPaths = new WeakMap<Annotation, { scale: number; path: Path2D }>()
 
+function freehandPath(points: Array<[number, number, number]>, size: number, simulatePressure: boolean, last: boolean) {
   const strokeOutline = getStroke(points, {
-    size: options.size,
+    size,
     thinning: 0.5,
     smoothing: 0.5,
     streamline: 0.5,
-    simulatePressure: options.simulatePressure,
-    last: options.last,
+    simulatePressure,
+    last,
   })
 
-  if (strokeOutline.length === 0) return
-
-  ctx.save()
-  ctx.globalAlpha = options.opacity
-  ctx.fillStyle = options.color
-  ctx.beginPath()
-  ctx.moveTo(strokeOutline[0][0], strokeOutline[0][1])
-  for (let i = 1; i < strokeOutline.length; i++) {
-    ctx.lineTo(strokeOutline[i][0], strokeOutline[i][1])
-  }
-  ctx.closePath()
-  ctx.fill()
-  ctx.restore()
+  const path = new Path2D()
+  if (!strokeOutline.length) return path
+  path.moveTo(strokeOutline[0][0], strokeOutline[0][1])
+  for (let i = 1; i < strokeOutline.length; i++) path.lineTo(strokeOutline[i][0], strokeOutline[i][1])
+  path.closePath()
+  return path
 }
 
-// ── List prefix helper ──────────────────────────────────
-
-function applyListPrefix(text: string, listType: 'none' | 'bullet' | 'numbered' | undefined): string {
-  if (!listType || listType === 'none') return text
-  const lines = text.split('\n')
-  return lines.map((line, i) => {
-    if (!line.trim()) return line
-    const prefix = listType === 'bullet' ? '•  ' : `${i + 1}.  `
-    return prefix + line
-  }).join('\n')
+export function drawInk(ctx: CanvasRenderingContext2D, points: Point[], pressure: number[] | undefined,
+  scale: number, strokeWidth: number, highlighter: boolean, committed?: Annotation) {
+  if (points.length < 2) return
+  const cached = committed && inkPaths.get(committed)
+  let path = cached?.scale === scale ? cached.path : undefined
+  if (!path) {
+    if (highlighter) {
+      path = new Path2D()
+      path.moveTo(points[0].x * scale, points[0].y * scale)
+      for (let i = 1; i < points.length; i++) path.lineTo(points[i].x * scale, points[i].y * scale)
+    } else {
+      const input = points.map((p, i): [number, number, number] => [p.x * scale, p.y * scale, pressure?.[i] ?? 0.5])
+      path = freehandPath(input, strokeWidth * scale * 2, !pressure?.some(p => p !== 0.5 && p !== 0), !!committed)
+    }
+    if (committed) inkPaths.set(committed, { scale, path })
+  }
+  if (highlighter) {
+    // A single stroke composites once, even at self-intersections.
+    ctx.lineWidth = strokeWidth * scale
+    ctx.lineCap = 'butt'
+    ctx.lineJoin = 'bevel'
+    ctx.setLineDash([])
+    ctx.stroke(path)
+  } else {
+    ctx.fill(path)
+  }
 }
 
 // ── Canvas drawing ─────────────────────────────────────
@@ -170,47 +168,7 @@ export function drawAnnotation(ctx: CanvasRenderingContext2D, ann: Annotation, s
         }
         break
       }
-      // Freehand highlighter — render to offscreen canvas at full opacity, then
-      // composite onto main canvas at desired alpha. This prevents opacity stacking
-      // at path self-intersections and ensures identical appearance during draw and
-      // after commit.
-      if (pts.length < 2) break
-      {
-        // Compute bounding box for the offscreen canvas (with padding for stroke width)
-        const pad = ann.strokeWidth * scale
-        let minX = pts[0].x, maxX = pts[0].x, minY = pts[0].y, maxY = pts[0].y
-        for (const p of pts) {
-          if (p.x < minX) minX = p.x
-          if (p.x > maxX) maxX = p.x
-          if (p.y < minY) minY = p.y
-          if (p.y > maxY) maxY = p.y
-        }
-        const offX = minX * scale - pad
-        const offY = minY * scale - pad
-        const offW = Math.ceil((maxX - minX) * scale + pad * 2)
-        const offH = Math.ceil((maxY - minY) * scale + pad * 2)
-        if (offW < 1 || offH < 1) break
-
-        const offscreen = new OffscreenCanvas(offW, offH)
-        const offCtx = offscreen.getContext('2d')
-        if (!offCtx) break
-
-        // Draw the stroke at full opacity on the offscreen canvas
-        offCtx.strokeStyle = ann.color
-        offCtx.lineWidth = ann.strokeWidth * scale
-        offCtx.lineCap = 'butt'
-        offCtx.lineJoin = 'bevel'
-        offCtx.beginPath()
-        offCtx.moveTo(pts[0].x * scale - offX, pts[0].y * scale - offY)
-        for (let i = 1; i < pts.length; i++) {
-          offCtx.lineTo(pts[i].x * scale - offX, pts[i].y * scale - offY)
-        }
-        offCtx.stroke()
-
-        // Composite the offscreen canvas onto the main canvas at the desired alpha
-        ctx.globalAlpha = ann.opacity
-        ctx.drawImage(offscreen, offX, offY)
-      }
+      drawInk(ctx, pts, undefined, scale, ann.strokeWidth, true, ann)
       break
     }
     case 'pencil': {
@@ -221,16 +179,7 @@ export function drawAnnotation(ctx: CanvasRenderingContext2D, ann: Annotation, s
         for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x * scale, pts[i].y * scale)
         ctx.stroke()
       } else if (ann.pressure && ann.pressure.length === pts.length) {
-        // Pressure-sensitive rendering via perfect-freehand
-        const inputPts = pts.map((p, i) => [p.x * scale, p.y * scale, ann.pressure![i]] as [number, number, number])
-        const hasTruePressure = ann.pressure.some(p => p !== 0.5 && p !== 0)
-        renderFreehandStroke(ctx, inputPts, {
-          size: ann.strokeWidth * scale * 2,
-          simulatePressure: !hasTruePressure,
-          last: true,
-          color: ctx.strokeStyle as string,
-          opacity: ctx.globalAlpha,
-        })
+        drawInk(ctx, pts, ann.pressure, scale, ann.strokeWidth, false, ann)
       } else {
         drawSmoothPath(ctx, pts, scale)
       }
@@ -347,237 +296,62 @@ export function drawAnnotation(ctx: CanvasRenderingContext2D, ann: Annotation, s
       }
       break
     }
-    case 'text': {
-      if (!ann.text || !pts.length) break
-
-      // Apply rotation transform for text annotations rotated with the page
-      if (ann.rotation && ann.width !== undefined && ann.height !== undefined) {
-        const cx = (pts[0].x + ann.width / 2) * scale
-        const cy = (pts[0].y + ann.height / 2) * scale
-        ctx.save()
-        ctx.translate(cx, cy)
-        ctx.rotate((ann.rotation * Math.PI) / 180)
-        ctx.translate(-cx, -cy)
+    case 'text':
+    case 'callout': {
+      if (!pts.length) break
+      const callout = ann.type === 'callout'
+      const { x, y } = pts[0]
+      const w = ann.width || 0, h = ann.height || 0
+      const border = ann.borderColor ?? ann.color
+      ctx.scale(scale, scale)
+      if (ann.rotation) {
+        ctx.translate(x + w / 2, y + h / 2)
+        ctx.rotate(ann.rotation * Math.PI / 180)
+        ctx.translate(-x - w / 2, -y - h / 2)
       }
-
-      const baseFontSize = ann.fontSize || 16
-      let effectiveFontSize = baseFontSize
-      let yOffset = 0
-      if (ann.superscript) { effectiveFontSize *= 0.6; yOffset = -baseFontSize * 0.4 }
-      else if (ann.subscript) { effectiveFontSize *= 0.6; yOffset = baseFontSize * 0.2 }
-      const fs = effectiveFontSize * scale
-      const ff = ann.fontFamily || 'Arial'
-      const fontStyle = ann.italic ? 'italic' : 'normal'
-      const fontWeight = ann.bold ? 'bold' : 'normal'
-      ctx.font = `${fontStyle} ${fontWeight} ${fs}px "${ff}", sans-serif`
-      ctx.textBaseline = 'top'
+      if (callout || ann.backgroundColor) {
+        ctx.globalAlpha = callout ? 1 : 0.3
+        ctx.fillStyle = ann.backgroundColor ?? '#ffffff'
+        ctx.fillRect(x, y, w, h)
+      }
+      if (callout) {
+        ctx.strokeStyle = ctx.fillStyle = border
+        ctx.lineWidth = 1.5
+        ctx.strokeRect(x, y, w, h)
+        for (const point of ann.arrows ?? []) {
+          const { tip, origin, end, wings } = calloutArrow(ann, point)
+          ctx.beginPath()
+          ctx.moveTo(origin.x, origin.y)
+          ctx.lineTo(end.x, end.y)
+          ctx.stroke()
+          ctx.beginPath()
+          ctx.moveTo(tip.x, tip.y)
+          for (const wing of wings) ctx.lineTo(tip.x + wing.x, tip.y + wing.y)
+          ctx.closePath()
+          ctx.fill()
+        }
+      }
+      if (!ann.text) break
+      const { css, size, runs, decorations } = textLayout(ann)
+      ctx.font = css
+      ctx.textBaseline = 'alphabetic'
+      ctx.strokeStyle = ctx.fillStyle = ann.color
+      ctx.lineWidth = Math.max(0.5, size * 0.055)
       ctx.globalAlpha = ann.opacity
-      const align = ann.textAlign || 'left'
-      if (ann.width && ann.height) {
-        ctx.save()
+      if (w && h) {
         ctx.beginPath()
-        ctx.rect(pts[0].x * scale, pts[0].y * scale, ann.width * scale, ann.height * scale)
+        ctx.rect(x, y, w, h)
         ctx.clip()
       }
-      const textLH = ann.lineHeight || 1.3
-      const processedText = applyListPrefix(ann.text, ann.listType)
-
-      if (ann.backgroundColor && ann.width && ann.height) {
-        ctx.save()
-        ctx.globalAlpha = 0.3
-        ctx.fillStyle = ann.backgroundColor
-        ctx.fillRect(pts[0].x * scale, pts[0].y * scale, ann.width * scale, ann.height * scale)
-        ctx.restore()
-        ctx.globalAlpha = ann.opacity
-        ctx.fillStyle = ann.color
-      }
-
-      if (ann.width) {
-        const lines = wrapText(processedText, ann.width, effectiveFontSize, ann.bold, (t: string) => ctx.measureText(t).width / scale)
-        const lineH = effectiveFontSize * textLH
-        for (let i = 0; i < lines.length; i++) {
-          const lineY = (pts[0].y + yOffset + lineH * i) * scale
-          let lineX = pts[0].x * scale
-
-          // Justify alignment: distribute words across full width (except last line)
-          if (align === 'justify' && i < lines.length - 1) {
-            const words = lines[i].split(' ')
-            if (words.length > 1) {
-              const totalTextWidth = words.reduce((sum, w) => sum + ctx.measureText(w).width, 0)
-              const extraSpace = (ann.width * scale - totalTextWidth) / (words.length - 1)
-              let xPos = pts[0].x * scale
-              for (const word of words) {
-                ctx.fillText(word, xPos, lineY)
-                xPos += ctx.measureText(word).width + extraSpace
-              }
-              // Underline/strikethrough for justified line
-              if (ann.underline) {
-                const uy = lineY + fs * 0.95
-                ctx.beginPath(); ctx.moveTo(pts[0].x * scale, uy); ctx.lineTo(pts[0].x * scale + ann.width * scale, uy)
-                ctx.lineWidth = Math.max(1, fs * 0.06); ctx.strokeStyle = ann.color; ctx.stroke()
-              }
-              if (ann.strikethrough) {
-                const sy = lineY + fs * 0.4
-                ctx.beginPath(); ctx.moveTo(pts[0].x * scale, sy); ctx.lineTo(pts[0].x * scale + ann.width * scale, sy)
-                ctx.lineWidth = Math.max(1, fs * 0.06); ctx.strokeStyle = ann.color; ctx.stroke()
-              }
-              continue
-            }
-          }
-
-          if (align === 'center') lineX += (ann.width * scale - ctx.measureText(lines[i]).width) / 2
-          else if (align === 'right') lineX += ann.width * scale - ctx.measureText(lines[i]).width
-          ctx.fillText(lines[i], lineX, lineY)
-          if (ann.underline) {
-            const tw = ctx.measureText(lines[i]).width
-            const uy = lineY + fs * 0.95
-            ctx.beginPath(); ctx.moveTo(lineX, uy); ctx.lineTo(lineX + tw, uy)
-            ctx.lineWidth = Math.max(1, fs * 0.06); ctx.strokeStyle = ann.color; ctx.stroke()
-          }
-          if (ann.strikethrough) {
-            const tw = ctx.measureText(lines[i]).width
-            const sy = lineY + fs * 0.4
-            ctx.beginPath(); ctx.moveTo(lineX, sy); ctx.lineTo(lineX + tw, sy)
-            ctx.lineWidth = Math.max(1, fs * 0.06); ctx.strokeStyle = ann.color; ctx.stroke()
-          }
-        }
-      } else {
-        const lines = processedText.split('\n')
-        for (let i = 0; i < lines.length; i++) {
-          const lineY = (pts[0].y + yOffset + effectiveFontSize * textLH * i) * scale
-          ctx.fillText(lines[i], pts[0].x * scale, lineY)
-          if (ann.underline) {
-            const tw = ctx.measureText(lines[i]).width
-            const uy = lineY + fs * 0.95
-            ctx.beginPath(); ctx.moveTo(pts[0].x * scale, uy); ctx.lineTo(pts[0].x * scale + tw, uy)
-            ctx.lineWidth = Math.max(1, fs * 0.06); ctx.strokeStyle = ann.color; ctx.stroke()
-          }
-          if (ann.strikethrough) {
-            const tw = ctx.measureText(lines[i]).width
-            const sy = lineY + fs * 0.4
-            ctx.beginPath(); ctx.moveTo(pts[0].x * scale, sy); ctx.lineTo(pts[0].x * scale + tw, sy)
-            ctx.lineWidth = Math.max(1, fs * 0.06); ctx.strokeStyle = ann.color; ctx.stroke()
-          }
-        }
-      }
-      if (ann.width && ann.height) ctx.restore()
-      if (ann.rotation) ctx.restore()
-      break
-    }
-    case 'callout': {
-      if (!pts.length || !ann.width || !ann.height) break
-
-      // Apply rotation transform for callout annotations rotated with the page
-      if (ann.rotation) {
-        const cx = (pts[0].x + ann.width / 2) * scale
-        const cy = (pts[0].y + ann.height / 2) * scale
-        ctx.save()
-        ctx.translate(cx, cy)
-        ctx.rotate((ann.rotation * Math.PI) / 180)
-        ctx.translate(-cx, -cy)
-      }
-
-      const bx = pts[0].x * scale, by = pts[0].y * scale
-      const bw = ann.width * scale, bh = ann.height * scale
-      const calloutColor = ann.color || '#000000'
-
-      ctx.fillStyle = '#ffffff'
-      ctx.globalAlpha = 1
-      ctx.fillRect(bx, by, bw, bh)
-      ctx.strokeStyle = calloutColor
-      ctx.lineWidth = 1.5 * scale
-      ctx.strokeRect(bx, by, bw, bh)
-
-      if (ann.text) {
-        const cBaseFontSize = ann.fontSize || 14
-        let cEffectiveFontSize = cBaseFontSize
-        let cYOffset = 0
-        if (ann.superscript) { cEffectiveFontSize *= 0.6; cYOffset = -cBaseFontSize * 0.4 }
-        else if (ann.subscript) { cEffectiveFontSize *= 0.6; cYOffset = cBaseFontSize * 0.2 }
-        const cfs = cEffectiveFontSize * scale
-        const cff = ann.fontFamily || 'Arial'
-        const cFontStyle = ann.italic ? 'italic' : 'normal'
-        const cFontWeight = ann.bold ? 'bold' : 'normal'
-        ctx.font = `${cFontStyle} ${cFontWeight} ${cfs}px "${cff}", sans-serif`
-        ctx.fillStyle = calloutColor
-        ctx.textBaseline = 'top'
-        const cAlign = ann.textAlign || 'left'
-        const calloutLH = ann.lineHeight || 1.3
-        const cProcessedText = applyListPrefix(ann.text, ann.listType)
-        const lines = wrapText(cProcessedText, ann.width - 8, cEffectiveFontSize, ann.bold, (t: string) => ctx.measureText(t).width / scale)
-        const lineH = cEffectiveFontSize * calloutLH
-        const padding = 4 * scale
-        const availW = bw - padding * 2
-        for (let i = 0; i < lines.length; i++) {
-          const lineY = by + padding + (cYOffset + lineH * i) * scale
-          let lineX = bx + padding
-
-          // Justify alignment for callout (except last line)
-          if (cAlign === 'justify' && i < lines.length - 1) {
-            const words = lines[i].split(' ')
-            if (words.length > 1) {
-              const totalTextWidth = words.reduce((sum, w) => sum + ctx.measureText(w).width, 0)
-              const extraSpace = (availW - totalTextWidth) / (words.length - 1)
-              let xPos = bx + padding
-              for (const word of words) {
-                ctx.fillText(word, xPos, lineY)
-                xPos += ctx.measureText(word).width + extraSpace
-              }
-              if (ann.underline) {
-                const uy = lineY + cfs * 0.95
-                ctx.beginPath(); ctx.moveTo(bx + padding, uy); ctx.lineTo(bx + padding + availW, uy)
-                ctx.lineWidth = Math.max(1, cfs * 0.06); ctx.strokeStyle = calloutColor; ctx.stroke()
-              }
-              if (ann.strikethrough) {
-                const sy = lineY + cfs * 0.4
-                ctx.beginPath(); ctx.moveTo(bx + padding, sy); ctx.lineTo(bx + padding + availW, sy)
-                ctx.lineWidth = Math.max(1, cfs * 0.06); ctx.strokeStyle = calloutColor; ctx.stroke()
-              }
-              continue
-            }
-          }
-
-          if (cAlign === 'center') lineX += (availW - ctx.measureText(lines[i]).width) / 2
-          else if (cAlign === 'right') lineX += availW - ctx.measureText(lines[i]).width
-          ctx.fillText(lines[i], lineX, lineY)
-          if (ann.underline) {
-            const tw = ctx.measureText(lines[i]).width
-            const uy = lineY + cfs * 0.95
-            ctx.beginPath(); ctx.moveTo(lineX, uy); ctx.lineTo(lineX + tw, uy)
-            ctx.lineWidth = Math.max(1, cfs * 0.06); ctx.strokeStyle = calloutColor; ctx.stroke()
-          }
-          if (ann.strikethrough) {
-            const tw = ctx.measureText(lines[i]).width
-            const sy = lineY + cfs * 0.4
-            ctx.beginPath(); ctx.moveTo(lineX, sy); ctx.lineTo(lineX + tw, sy)
-            ctx.lineWidth = Math.max(1, cfs * 0.06); ctx.strokeStyle = calloutColor; ctx.stroke()
-          }
-        }
-      }
-
-      if (ann.arrows && ann.arrows.length > 0) {
-        ctx.strokeStyle = calloutColor
-        ctx.fillStyle = calloutColor
-        ctx.lineWidth = 1.5 * scale
-        ctx.globalAlpha = 1
-        for (const tip of ann.arrows) {
-          const origin = nearestPointOnRect(pts[0].x, pts[0].y, ann.width, ann.height, tip.x, tip.y)
-          const ox = origin.x * scale, oy = origin.y * scale
-          const tx = tip.x * scale, ty = tip.y * scale
-          const aAngle = Math.atan2(ty - oy, tx - ox)
-          const aHl = Math.min(28, Math.max(14, 1.5 * scale * 2.5))
-          const aHalf = Math.PI / 7
-          const abx = tx - aHl * Math.cos(aAngle)
-          const aby = ty - aHl * Math.sin(aAngle)
-          ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(abx, aby); ctx.stroke()
+      for (const line of runs) {
+        for (const span of line.spans) ctx.fillText(span.text, x + span.x, y + line.y)
+        for (const dy of decorations) {
           ctx.beginPath()
-          ctx.moveTo(tx, ty)
-          ctx.lineTo(tx - aHl * Math.cos(aAngle - aHalf), ty - aHl * Math.sin(aAngle - aHalf))
-          ctx.lineTo(tx - aHl * Math.cos(aAngle + aHalf), ty - aHl * Math.sin(aAngle + aHalf))
-          ctx.closePath(); ctx.fill()
+          ctx.moveTo(x + line.x, y + line.y + dy)
+          ctx.lineTo(x + line.x + line.width, y + line.y + dy)
+          ctx.stroke()
         }
       }
-      if (ann.rotation) ctx.restore()
       break
     }
     case 'stamp': {

@@ -78,7 +78,7 @@ export function ExportModal({
               </span>
             </div>
             <p className="text-xs text-white/50 leading-relaxed">
-              Annotations visible in any PDF viewer. Edit data preserved — can be reopened in Multitool for further editing.
+              Share a marked-up PDF. Reopen it in Multitool to edit annotations and review comments.
             </p>
           </button>
 
@@ -103,7 +103,7 @@ export function ExportModal({
               </span>
             </div>
             <p className="text-xs text-white/50 leading-relaxed">
-              All annotations permanently flattened. Clean deliverable — not editable.
+              Flatten visible Multitool markups into the PDF and leave out review notes.
             </p>
           </button>
         </div>
@@ -113,7 +113,7 @@ export function ExportModal({
           <div className="flex items-start gap-3 p-3 mb-5 rounded-lg bg-amber-500/10 border border-amber-500/30">
             <AlertTriangle size={18} className="text-amber-400 shrink-0 mt-0.5" />
             <p className="text-xs text-amber-300 leading-relaxed">
-              All annotations will be permanently flattened. Comments, statuses, and edit history will not be recoverable.
+              This copy excludes Multitool comments, sticky notes and hidden layers. Annotations in the original PDF are preserved.
             </p>
           </div>
         )}
@@ -176,7 +176,7 @@ export function ExportModal({
       {/* Final Submittal confirmation dialog */}
       <Modal open={showFinalConfirm} onClose={handleCancelConfirm} title="Confirm Final Export" width="sm">
         <p className="text-sm text-white/70 mb-5 leading-relaxed">
-          Are you sure? This cannot be undone. The exported PDF will not be editable in Multitool.
+          Export a flattened copy? Save a review copy too if you want to edit these markups later.
         </p>
         <div className="flex items-center justify-end gap-3">
           <Button variant="ghost" onClick={handleCancelConfirm}>

@@ -63,7 +63,7 @@ function groupItemsIntoLines(items: readonly FindTextItem[]): FindLine[] {
     const current = lines[lines.length - 1]
     if (current && Math.abs(centerY - current.centerY) <= lineThreshold) {
       current.items.push(item)
-      current.centerY = current.items.reduce((sum, lineItem) => sum + lineItem.y + lineItem.height / 2, 0) / current.items.length
+      current.centerY += (centerY - current.centerY) / current.items.length
       current.y = Math.min(current.y, item.y)
     } else {
       lines.push({ y: item.y, centerY, items: [item] })

@@ -1,33 +1,12 @@
-import { PDFDocument, PDFName, PDFString, PDFDict } from 'pdf-lib'
+import { PDFDocument, PDFName, PDFString, PDFDict, PDFArray, PDFContentStream, PDFRawStream, PDFRef } from 'pdf-lib'
 
 import type { EmbeddedAnnotationData } from './types.ts'
 
 const METADATA_KEY = 'MultitoolAnnotations'
-/**
- * Keys written by earlier versions of the app. They are still read so that
- * annotated PDFs exported before the rename can be reopened and edited.
- */
+// Read both legacy keys so older review PDFs remain editable.
 const LEGACY_APEX_KEY = 'ApexAnnotations'
 const LEGACY_METADATA_KEY = 'LotusWorksAnnotations'
 const GZIP_MAGIC = [0x1f, 0x8b] as const
-
-// ── UTF-8 safe base64 helpers ──────────────────────────────────────────
-
-function utf8ToBase64(str: string): string {
-  return btoa(
-    encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (_, p1: string) =>
-      String.fromCharCode(parseInt(p1, 16))
-    )
-  )
-}
-
-function base64ToUtf8(b64: string): string {
-  return decodeURIComponent(
-    Array.from(atob(b64), (c) =>
-      '%' + c.charCodeAt(0).toString(16).padStart(2, '0')
-    ).join('')
-  )
-}
 
 // ── Compression helpers ────────────────────────────────────────────────
 
@@ -38,43 +17,12 @@ async function compressGzip(input: string): Promise<Uint8Array | null> {
   const stream = new Blob([encoder.encode(input)])
     .stream()
     .pipeThrough(new CompressionStream('gzip'))
-  const reader = stream.getReader()
-
-  const chunks: Uint8Array[] = []
-  let totalLength = 0
-
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    chunks.push(value)
-    totalLength += value.byteLength
-  }
-
-  const result = new Uint8Array(totalLength)
-  let offset = 0
-  for (const chunk of chunks) {
-    result.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return result
+  return new Uint8Array(await new Response(stream).arrayBuffer())
 }
 
 async function decompressGzip(data: Uint8Array): Promise<string> {
-  const stream = new Blob([data])
-    .stream()
-    .pipeThrough(new DecompressionStream('gzip'))
-  const reader = stream.getReader()
-
-  const chunks: Uint8Array[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    chunks.push(value)
-  }
-
-  const decoder = new TextDecoder()
-  return chunks.map((c) => decoder.decode(c, { stream: true })).join('') +
-    decoder.decode()
+  const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))
+  return new Response(stream).text()
 }
 
 function isGzipCompressed(bytes: Uint8Array): boolean {
@@ -120,96 +68,86 @@ function getInfoDict(doc: PDFDocument): PDFDict {
  * Embeds annotation data into a PDF's metadata using a custom Info dict key.
  * The data is JSON-serialized, optionally gzip-compressed, and base64-encoded.
  */
-export async function embedAnnotationData(
-  pdfBytes: Uint8Array,
-  data: EmbeddedAnnotationData
-): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(pdfBytes)
-  const json = JSON.stringify(data)
-
+export async function writeReviewData(doc: PDFDocument, data: EmbeddedAnnotationData, lastSourceObject: number): Promise<void> {
+  // Rasterized Unicode lines and stamps are separate image objects. Mark only
+  // images created by this export so an edit can discard the old pixels too.
+  await doc.flush()
+  for (const [ref, object] of doc.context.enumerateIndirectObjects()) {
+    if (ref.objectNumber > lastSourceObject && object instanceof PDFRawStream
+      && object.dict.get(PDFName.of('Subtype')) === PDFName.of('Image')) {
+      object.dict.set(appearanceKey, PDFName.of('Image'))
+    }
+  }
+  // Loaded streams are PDFRawStream objects. Mark only the new drawing stream
+  // appended by pdf-lib, never an existing stream from the source document.
+  for (const page of doc.getPages()) {
+    const contents = page.node.Contents()
+    if (!(contents instanceof PDFArray) || !contents.size()) continue
+    const last = contents.lookup(contents.size() - 1)
+    if (last instanceof PDFContentStream) last.dict.set(appearanceKey, PDFName.of('Preview'))
+  }
+  const json = JSON.stringify({ ...data, separateAppearance: true })
   const compressed = await compressGzip(json)
-
-  let encoded: string
-  if (compressed !== null) {
-    encoded = uint8ArrayToBase64(compressed)
-  } else {
-    encoded = utf8ToBase64(json)
-  }
-
-  let infoDict: PDFDict
-  try {
-    infoDict = getInfoDict(doc)
-  } catch {
-    doc.setTitle('')
-    infoDict = getInfoDict(doc)
-  }
-  infoDict.set(PDFName.of(METADATA_KEY), PDFString.of(encoded))
-
-  const savedBytes = await doc.save()
-  return savedBytes
+  const encoded = uint8ArrayToBase64(compressed ?? new TextEncoder().encode(json))
+  if (!doc.context.trailerInfo.Info) doc.setTitle('')
+  getInfoDict(doc).set(PDFName.of(METADATA_KEY), PDFString.of(encoded))
 }
 
-/**
- * Extracts embedded annotation data from a PDF's custom metadata key.
- * Returns null if no embedded data is found or if the data is invalid.
- */
-export async function extractAnnotationData(
-  pdfBytes: Uint8Array
-): Promise<EmbeddedAnnotationData | null> {
-  try {
-    const doc = await PDFDocument.load(pdfBytes)
-    const infoDict = getInfoDict(doc)
+const appearanceKey = PDFName.of('MultitoolAppearance')
+const keys = [METADATA_KEY, LEGACY_APEX_KEY, LEGACY_METADATA_KEY]
 
-    // Try the current key first, then the two legacy keys
-    let entry = infoDict.lookup(PDFName.of(METADATA_KEY))
-    if (entry === undefined || !(entry instanceof PDFString)) {
-      entry = infoDict.lookup(PDFName.of(LEGACY_APEX_KEY))
-    }
-    if (entry === undefined || !(entry instanceof PDFString)) {
-      entry = infoDict.lookup(PDFName.of(LEGACY_METADATA_KEY))
-    }
-    if (entry === undefined) return null
-    if (!(entry instanceof PDFString)) return null
-
-    const encoded = entry.asString()
-
-    const rawBytes = base64ToUint8Array(encoded)
-
-    let json: string
-    if (isGzipCompressed(rawBytes)) {
-      json = await decompressGzip(rawBytes)
-    } else {
-      json = base64ToUtf8(encoded)
-    }
-
-    const parsed: unknown = JSON.parse(json)
-    if (!isValidAnnotationData(parsed)) return null
-
-    return parsed
-  } catch {
-    return null
-  }
+/** Also strip previous review data when exporting older, untagged reviews. */
+export function clearReviewData(doc: PDFDocument) {
+  const ref = doc.context.trailerInfo.Info
+  if (!ref) return
+  const info = doc.context.lookup(ref)
+  if (info instanceof PDFDict) for (const key of keys) info.delete(PDFName.of(key))
 }
 
-/**
- * Quick check: returns true if the PDF contains embedded Multitool annotation data.
- */
-export async function hasEmbeddedAnnotations(
-  pdfBytes: Uint8Array
-): Promise<boolean> {
-  try {
-    const doc = await PDFDocument.load(pdfBytes)
-    const infoDict = getInfoDict(doc)
-    // Check the current key first, then the two legacy keys
-    const entry = infoDict.lookup(PDFName.of(METADATA_KEY))
-    if (entry instanceof PDFString) return true
-    const apexEntry = infoDict.lookup(PDFName.of(LEGACY_APEX_KEY))
-    if (apexEntry instanceof PDFString) return true
-    const legacyEntry = infoDict.lookup(PDFName.of(LEGACY_METADATA_KEY))
-    return legacyEntry instanceof PDFString
-  } catch {
-    return false
+/** Read the custom Info fields already decoded by the PDF.js worker. */
+export async function readReviewData(info: unknown): Promise<EmbeddedAnnotationData | null> {
+  const custom = (info as { Custom?: Record<string, unknown> } | null)?.Custom
+  if (!custom) return null
+  const encoded = keys.map(key => custom[key]).find(value => typeof value === 'string')
+  if (!encoded) return null
+  const bytes = base64ToUint8Array(encoded)
+  const json = isGzipCompressed(bytes) ? await decompressGzip(bytes) : new TextDecoder().decode(bytes)
+  const data: unknown = JSON.parse(json)
+  return isValidAnnotationData(data) && data.version === 1 ? data : null
+}
+
+/** Build the editable base once. Other viewers still see the complete review PDF. */
+export async function removeReviewAppearance(file: File, data: EmbeddedAnnotationData): Promise<File> {
+  const doc = await PDFDocument.load(await file.arrayBuffer(), { updateMetadata: false })
+  const previewImages = new Set<PDFRef>()
+  for (const [ref, object] of doc.context.enumerateIndirectObjects()) {
+    if (object instanceof PDFRawStream && object.dict.get(appearanceKey) === PDFName.of('Image')) {
+      previewImages.add(ref)
+    }
   }
+  for (const [index, page] of doc.getPages().entries()) {
+    const images = page.node.Resources()?.lookupMaybe(PDFName.of('XObject'), PDFDict)
+    if (images) {
+      for (const [key, ref] of images.entries()) {
+        if (ref instanceof PDFRef && previewImages.has(ref)) images.delete(key)
+      }
+    }
+    const contents = page.node.Contents()
+    if (contents instanceof PDFArray) {
+      for (let i = contents.size() - 1; i >= 0; i--) {
+        const stream = contents.lookup(i)
+        if (!(stream instanceof PDFRawStream) || stream.dict.get(appearanceKey) !== PDFName.of('Preview')) continue
+        const ref = contents.get(i)
+        contents.remove(i)
+        if (ref instanceof PDFRef) doc.context.delete(ref)
+      }
+    }
+    const box = data.originalMediaBoxes?.[index + 1]
+    if (box) page.setMediaBox(box.x, box.y, box.width, box.height)
+  }
+  for (const ref of previewImages) doc.context.delete(ref)
+  clearReviewData(doc)
+  return new File([await doc.save()], file.name, { type: 'application/pdf', lastModified: file.lastModified })
 }
 
 // ── Validation ─────────────────────────────────────────────────────────

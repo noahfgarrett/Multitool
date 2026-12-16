@@ -29,6 +29,7 @@ export interface Annotation {
   textAlign?: 'left' | 'center' | 'right' | 'justify'
   width?: number   // textbox width (doc space) — text & callout
   height?: number  // textbox height (doc space) — text & callout
+  borderColor?: string // callout frame and arrows
   arrows?: Point[] // callout only: arrow tip positions
   smooth?: boolean // false = straight segments (eraser fragments from shapes)
   rects?: { x: number; y: number; w: number; h: number }[] // text highlight rectangles
@@ -162,6 +163,10 @@ export interface EmailGroup {
 
 /** Full annotation data embedded in PDF metadata for "For Review" exports */
 export interface EmbeddedAnnotationData {
+  layers?: AnnotationLayer[]
+  separateAppearance?: boolean
+  cropRegions?: Record<number, { x: number; y: number; w: number; h: number }>
+  originalMediaBoxes?: Record<number, { x: number; y: number; width: number; height: number }>
   version: number
   annotations: Record<number, Annotation[]>
   measurements: Record<number, unknown[]>

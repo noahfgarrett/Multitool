@@ -65,7 +65,7 @@ export function maxScroll(natural: number, zoom: number, totalPad: number, clien
  * 2. Clamp it to [0, maxScrollX] / [0, maxScrollY] — the same bounds the browser
  *    enforces, so the gesture can't show a position the commit can't reproduce.
  * 3. Derive the gesture-layer transform that reproduces exactly that scroll
- *    state over the start layout (tx = startScroll - scrollLeft, s = ratio).
+ *    state over the start layout, including the change in centering margin.
  *
  * The caller applies `translate3d(tx,ty,0) scale(s)` live, and on commit sets
  * `scrollLeft/scrollTop` — identical position, so no jump.
@@ -77,15 +77,16 @@ export function pinchFrame(
   targetZoom: number,
   maxScrollX: number,
   maxScrollY: number,
+  centerShiftX = 0,
 ): PinchFrame {
   const s = targetZoom / start.startZoom
   const anchorLocalX = start.startMidX - start.originX
   const anchorLocalY = start.startMidY - start.originY
-  const scrollLeft = clamp(start.originX + start.scrollLeft + anchorLocalX * s - midX, 0, Math.max(0, maxScrollX))
+  const scrollLeft = clamp(start.originX + centerShiftX + start.scrollLeft + anchorLocalX * s - midX, 0, Math.max(0, maxScrollX))
   const scrollTop = clamp(start.originY + start.scrollTop + anchorLocalY * s - midY, 0, Math.max(0, maxScrollY))
   return {
     s,
-    tx: start.scrollLeft - scrollLeft,
+    tx: centerShiftX + start.scrollLeft - scrollLeft,
     ty: start.scrollTop - scrollTop,
     scrollLeft,
     scrollTop,

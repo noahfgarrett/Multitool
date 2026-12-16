@@ -74,11 +74,6 @@ export interface GeneralDragState {
   origPoints: Point[]
 }
 
-export interface CalloutArrowDragState {
-  tipPt: Point
-  arrowIdx?: number
-}
-
 export interface RotationDragState {
   annId: string
   centerX: number
@@ -188,7 +183,6 @@ export function usePdfAnnotateState() {
   const [activeDraw, setActiveDraw] = useState<ToolType>('pencil')
 
   // Text tools dropdown
-  const [textDropdownOpen, setTextDropdownOpen] = useState(false)
   const [activeText, setActiveText] = useState<ToolType>('text')
 
   // Tool presets
@@ -247,11 +241,10 @@ export function usePdfAnnotateState() {
   const [mobileTopOverlayOpen, setMobileTopOverlayOpen] = useState(false)
   const [mobileThumbSheetOpen, setMobileThumbSheetOpen] = useState(false)
   const [mobileLongPressPopover, setMobileLongPressPopover] = useState<
-    | { tool: 'pencil' | 'highlighter' | 'text' | 'select' | 'eraser'; x: number; y: number }
+    | { tool: 'pencil' | 'highlighter' | 'text' | 'callout' | 'select' | 'eraser'; x: number; y: number }
     | null
   >(null)
   const [drawerShapesOpen, setDrawerShapesOpen] = useState(false)
-  const [drawerTextOpen, setDrawerTextOpen] = useState(false)
   const [drawerMeasureOpen, setDrawerMeasureOpen] = useState(false)
   const [drawerStampOpen, setDrawerStampOpen] = useState(false)
   const [drawerMoreToolsOpen, setDrawerMoreToolsOpen] = useState(false)
@@ -291,13 +284,8 @@ export function usePdfAnnotateState() {
   const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null)
   const [selectedAnnIds, setSelectedAnnIds] = useState<Set<string>>(new Set())
   const [editingTextId, setEditingTextId] = useState<string | null>(null)
-  const [editingTextValue, setEditingTextValue] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const blurTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const lastCommittedTextRef = useRef<{ id: string; text: string } | null>(null)
   const editingTextIdRef = useRef<string | null>(null)
-  const [textOverlayTick, setTextOverlayTick] = useState(0)
-  const escapeCommittedRef = useRef(false)
   const preHighlightRef = useRef<{ color: string; strokeWidth: number } | null>(null)
   const dblClickRef = useRef<{ time: number; pt: Point }>({ time: 0, pt: { x: 0, y: 0 } })
   const textDragRef = useRef<TextDragState | null>(null)
@@ -313,7 +301,6 @@ export function usePdfAnnotateState() {
   const trashZoneRef = useRef<HTMLDivElement>(null)
 
   // Callout arrow drag
-  const calloutArrowDragRef = useRef<CalloutArrowDragState | null>(null)
   const [selectedArrowIdx, setSelectedArrowIdx] = useState<number | null>(null)
 
   // Cloud polygon placement
@@ -413,7 +400,6 @@ export function usePdfAnnotateState() {
   const panRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null)
   const spaceHeldRef = useRef(false)
   const shapesDropdownRef = useRef<HTMLDivElement>(null)
-  const textDropdownRef = useRef<HTMLDivElement>(null)
   const zoomDropdownRef = useRef<HTMLDivElement>(null)
   const stampDropdownRef = useRef<HTMLDivElement>(null)
   const contextMenuRef = useRef<HTMLDivElement>(null)
@@ -563,7 +549,6 @@ export function usePdfAnnotateState() {
     // Shapes/text dropdowns
     shapesDropdownOpen, setShapesDropdownOpen,
     activeDraw, setActiveDraw,
-    textDropdownOpen, setTextDropdownOpen,
     activeText, setActiveText,
     // Tool presets
     toolPresets, setToolPresets, presetsOpen, setPresetsOpen,
@@ -583,7 +568,6 @@ export function usePdfAnnotateState() {
     isTouchDevice, drawerOpen, setDrawerOpen,
     drawerPinned, setDrawerPinned,
     drawerShapesOpen, setDrawerShapesOpen,
-    drawerTextOpen, setDrawerTextOpen,
     drawerMeasureOpen, setDrawerMeasureOpen,
     drawerStampOpen, setDrawerStampOpen,
     drawerMoreToolsOpen, setDrawerMoreToolsOpen,
@@ -613,14 +597,13 @@ export function usePdfAnnotateState() {
     selectedAnnId, setSelectedAnnId,
     selectedAnnIds, setSelectedAnnIds,
     editingTextId, setEditingTextId,
-    editingTextValue, setEditingTextValue,
-    textareaRef, blurTimeoutRef, lastCommittedTextRef,
-    editingTextIdRef, textOverlayTick, setTextOverlayTick,
-    escapeCommittedRef, preHighlightRef, dblClickRef,
+    textareaRef,
+    editingTextIdRef,
+    preHighlightRef, dblClickRef,
     textDragRef, generalDragRef, rotationDragRef,
     isDraggingAnn, setIsDraggingAnn, isOverTrash, setIsOverTrash, trashZoneRef,
     // Callout
-    calloutArrowDragRef, selectedArrowIdx, setSelectedArrowIdx,
+    selectedArrowIdx, setSelectedArrowIdx,
     // Cloud
     cloudPreviewRef, cloudLastClickRef,
     // Measurement
@@ -667,7 +650,7 @@ export function usePdfAnnotateState() {
     activePageRef, maxCanvasWidthRef, observerRef,
     scrollRef, innerRef, zoomLayoutRef, paddedWrapperRef, gestureTransformRef, pinchCommitRef, pageTileGridsRef, pendingOldTileGridsRef, zoomRef, focusModeRef, currentPageRef,
     panRef, spaceHeldRef,
-    shapesDropdownRef, textDropdownRef, zoomDropdownRef,
+    shapesDropdownRef, zoomDropdownRef,
     stampDropdownRef, contextMenuRef,
     hoverPosRef, eraserCursorDivRef, tooltipDivRef,
     cropDrawRef, pageRenderScaleRef, findInputRef,
